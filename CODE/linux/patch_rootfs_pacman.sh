@@ -13,9 +13,10 @@
 # ============================================================================
 set -Eeuo pipefail
 
-IMG="${1:-/mnt/d/Code/Deshab/SYSTEM/ESP/boot/linux-rootfs.img}"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+IMG="${1:-$REPO_ROOT/SYSTEM/ESP/boot/linux-rootfs.img}"
 BOOTSTRAP="${2:-/root/arch_rootfs_work/archlinux-bootstrap.tar.zst}"
-WRAPPER_SRC="/mnt/d/Code/Deshab/CODE/linux/initramfs/guest_boot.sh"
+WRAPPER_SRC="$REPO_ROOT/CODE/linux/initramfs/guest_boot.sh"
 
 MNT=/mnt/rootfspatch
 WORK=/root/rootfspatch

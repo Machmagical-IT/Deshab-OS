@@ -1,15 +1,18 @@
 #
 # DeshabOS Installer — minimal Linux 6.6 (x86_64)
 #
-# 用途：INSTALL/deshab-installer.iso 的内核。启动后由 busybox initramfs
-#       组网、从 GitHub Releases 拉取 deshab-release.img.gz 分卷并 dd 到目标盘。
+# 用途：ISO/deshab-installer.iso 的内核。启动后由 busybox initramfs 枚举
+#       宿主机以只读 virtio-blk 直通的镜像磁盘（serial=文件名），把它直接
+#       复制到目标盘。安装器全程不联网。
 #
 # 原则：
 #   - 单文件内置（无模块），initramfs 里不加载任何 .ko
 #   - 控制台双路：VGA/EFI framebuffer (tty0) + 串口 (ttyS0)
-#   - 仅有线网卡（WiFi 需要 firmware blob，超出“最简内核”范围）
-#   - 目标盘：NVMe / SATA(AHCI) / USB
-#   - 无 DRM / 无显示服务 / 无文件系统写支持（dd 直接写裸盘，不需要 fs 驱动）
+#   - 不装网卡驱动，也不开内核网络栈（无联网路径）
+#   - 不用 9p/virtio-fs：Windows 版 QEMU 11.0.0 未启用 fsdev，
+#     -fsdev local 直接报 "fsdev support is disabled"
+#   - 镜像源：只读 virtio-blk 直通；目标盘：NVMe / SATA(AHCI) / USB / virtio
+#   - 无 DRM / 无显示服务；无任何文件系统支持（读写都走裸块设备）
 #
 # 构建：make O=<out> installer_defconfig && make O=<out> -j$(nproc) bzImage
 #       （INSTALL/build_installer.sh 会把它复制到源码树 arch/x86/configs/）
@@ -58,28 +61,12 @@ CONFIG_PCI_MSI_IRQ_DOMAIN=y
 CONFIG_BINFMT_ELF=y
 CONFIG_BINFMT_SCRIPT=y
 
-# Networking (busybox udhcpc / wget)
-CONFIG_NET=y
-CONFIG_PACKET=y
-CONFIG_UNIX=y
-CONFIG_INET=y
-CONFIG_IP_MULTICAST=y
-CONFIG_INET_DIAG=y
-CONFIG_TCP_CONG_CUBIC=y
-CONFIG_SYN_COOKIES=y
-CONFIG_NETDEVICES=y
-CONFIG_ETHERNET=y
-CONFIG_VIRTIO_NET=y
-
-# 有线网卡（QEMU / VirtualBox / 常见板载）
-CONFIG_E1000=y
-CONFIG_E1000E=y
-CONFIG_R8169=y
-CONFIG_IGB=y
-CONFIG_8139TOO=y
+# virtio 总线 + 只读镜像源磁盘（宿主机 deshab-*.img 以 serial=文件名直通）
+# 安装器不开网络栈：既无网卡驱动，也无 NET 核心（9p 同样不需要）
 CONFIG_VIRTIO=y
 CONFIG_VIRTIO_PCI=y
 CONFIG_VIRTIO_PCI_LEGACY=y
+CONFIG_VIRTIO_BLK=y
 
 # Console：VGA 文本 + EFI framebuffer + 串口
 CONFIG_SERIAL_8250=y
@@ -98,6 +85,7 @@ CONFIG_UNIX98_PTYS=y
 CONFIG_VGA_CONSOLE=y
 CONFIG_FB=y
 CONFIG_FB_EFI=y
+CONFIG_FB_VESA=y
 CONFIG_FRAMEBUFFER_CONSOLE=y
 
 # EFI（UEFI 引导时取 GOP framebuffer；BIOS 引导时用 VGA 文本）
@@ -107,6 +95,7 @@ CONFIG_ACPI=y
 
 # 键盘（交互选择目标盘）
 CONFIG_INPUT=y
+CONFIG_INPUT_EVDEV=y
 CONFIG_INPUT_KEYBOARD=y
 CONFIG_KEYBOARD_ATKBD=y
 CONFIG_HID=y

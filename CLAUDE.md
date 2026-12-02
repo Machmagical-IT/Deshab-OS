@@ -255,6 +255,28 @@ build.ps1: 编译 UTSM/工具/驱动，把 SYSTEM/{ESP,DATA,WIN} 打成 GPT 三�
   运行期改 [panic] mode（strict|fallback）即可在 NE 镜像上恢复严格 panic，无需重新打包。
 ISO/run_qemu.bat [dev|release|realtest|ne]: 用 QEMU + UEFI 固件启动对应镜像（默认 dev），串口输出到 stdio。
 ISO/run_qemu_kvm.sh: 默认 12G 内存（Limine 会把 SYSTEM/boot 里的 rootfs 模块装进内存）。
+
+安装器（INSTALL/，2026-12-02 起改为"直接复制"，不再联网下载）：
+  wsl bash INSTALL/build_installer.sh → INSTALL/installer/{bzImage,initrd.gz} + ISO/deshab-installer.iso
+    （grub-mkrescue 混合 BIOS+UEFI，约 18MB；内核配置 INSTALL/configs/installer_defconfig，
+     无网卡、无网络栈、无 9p）。
+  安装方式 = 宿主机把 ISO 文件夹里的每个 deshab-*.img 以**只读 virtio-blk 磁盘**直通进 guest
+    （-device virtio-blk-pci,serial=<文件名>），安装器用 serial 还原文件名列出镜像源，
+    把选中的磁盘直接复制到目标盘；全程不联网、不下载、不校验 SHA。
+  不用 9p/virtio-fs：Windows 版 QEMU 11.0.0 编译时未启用 fsdev
+    （-fsdev local 直接报 "fsdev support is disabled"，-device help 里也没有 virtio-9p-pci）。
+  ISO/run_installer.bat：[1] 安装启动（自动枚举本文件夹 deshab-*.img 逐个接入为只读盘；
+      缺 deshab-target.img 时 qemu-img create 26G 作为目标盘）
+      [2] 从 deshab-target.img 启动装好的系统。
+  图形安装器 INSTALL/installer/gui（Go 静态、framebuffer 自绘、evdev 键鼠）；
+    无 /dev/fb0 或 cmdline installer.console=text|serial 时回退文本安装器
+    INSTALL/installer/initramfs/init.text。
+  **改界面文案后必须重跑** powershell -File INSTALL\installer\gui\tools\genfont.ps1
+    （位图字体只嵌入源码里出现过的字符，漏跑 = 新字变空白）。
+  错误码 INSTALLER-E05/E06/E07/E08/E09/E12/E14/E17/E18/E19，登记见 docs/STATUS.md。
+  无头验证工装（.build_tmp，非交付物）：qemu_gui_test.ps1（HMP sendkey 驱动 GRUB→选镜像→
+    选盘→YES→复制→自动关机，SHA256 逐字节对拍）、qemu_text_test.ps1（GRUB 第 3 项串口文本路径，
+    -serial tcp 交互）、ppm2png.ps1（screendump PPM 转 PNG 供目视验收）。
 build.ps1 自动把 Git usr/bin 加入 PATH（sh.exe + mkdir），解决 make `mkdir -p` 在 cmd.exe 下失败的问题。
 ```
 

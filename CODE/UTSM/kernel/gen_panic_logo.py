@@ -6,10 +6,12 @@
 Usage: python gen_panic_logo.py <src.png> <out.c> [target_width]
 """
 import sys
+from pathlib import Path
 from PIL import Image
 
-SRC = r"D:/Code/Deshab/TEXTURES/panic/machmagic.png"
-DST = r"D:/Code/Deshab/CODE/UTSM/kernel/panic_logo_data.inc"
+ROOT = Path(__file__).resolve().parents[2]  # 仓库根（脚本在 CODE/UTSM/kernel/ 下）
+SRC = str(ROOT / "TEXTURES" / "panic" / "machmagic.png")
+DST = str(Path(__file__).resolve().parent / "panic_logo_data.inc")
 TARGET_W = 384
 
 

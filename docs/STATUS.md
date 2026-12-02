@@ -113,6 +113,7 @@
 **ZTS 错误码**：ZTS-E01..E14（模块头/ELF/重定位/符号/校验/依赖/槽位/检查点/差分/状态写/签名/执行/状态槽/参数）、ZTS-E90（内部不变量）——模块是外部输入，失败回滚+日志，不 panic 内核；详见 `docs/RE/ZTS子系统设计.md` §7。
 **ZT5 guest 错误码**：ZT5-E01..E14（ELF/入口/boot area/kernel/fb/modules/RAM 分配与 EPT 映射）、ZT5-E20/E21（请求 guest 但模块缺失/启动失败）——属于启动期硬依赖，strict 模式 panic；详见 `CODE/UTSM/include/utsm/zt5_loader.h` 与 `docs/RE/ZTS子系统设计.md` §9。
 **引导转圈**：SAS-E04/E05（调度器 LAPIC 定时器 / tick 处理函数）、SAS-E06 `SPINNER TASK FAILED`（深蓝引导屏的转圈任务创建失败）。转圈是优先级 0 的内核任务，16ms 一拍；guest 运行期间 `lapic_irq_quiesce` 罩住主机定时器，返回后重新 `sti`。
+**安装器错误码（INSTALL/，宿主侧 Linux 安装器，不属于内核 panic 体系）**：E05 用户取消、E06 目标磁盘无效/不是块设备、E07 读不到目标盘容量（选中了分区而非整盘）、E08 目标盘容量小于镜像、E09 未输入大写 YES 确认、E12 写盘失败（打开 /dev/X / 写入 / fsync）、E14 没有键盘或鼠标（图形界面不可用，提示改用文本模式）、E17 枚举镜像磁盘失败（/sys/block 不可读）、E18 没有发现镜像磁盘（宿主机未把 deshab-*.img 以只读磁盘接入）、E19 读取镜像磁盘失败或长度不符。图形安装器显示错误屏并可重试，文本安装器打印错误码后 15 秒关机。镜像传输 = **只读 virtio-blk 直通**（`-device virtio-blk-pci,serial=<文件名>`），不用 9p：Windows 版 QEMU 11.0.0 未启用 fsdev。
 **probe 型缺席白名单**（登记于 CLAUDE.md §3）：无块设备时 srv.fs.fat32.* 缺席 warn 跳过；FUCK `[drivers]` 关闭模块的服务缺席由消费方 probe 显式处理；P6b 新增 `srv.input.mouse.poll` 缺席（INPUT-E02）→ 鼠标禁用、键盘继续，因为交互入口的硬依赖只有 `srv.input.kbd.poll`。
 
 ### A 方案：EFI 引导器取代 Limine（2026-10-18）

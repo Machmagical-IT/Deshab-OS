@@ -43,3 +43,14 @@ INSTALL/.isotree/
 # 本地运行日志（如 run_qemu.bat > deshab_log.log 的串口输出）
 *.log
 deshab_log.log
+
+# Windows guest 取证工装的大件生成物/系统二进制（脚本与小型证据 txt 入库）
+ISO/*.dis
+ISO/ntoskrnl.exe
+ISO/ntoskrnl.sym
+ISO/ntoskrnl_pub.txt
+ISO/wt_sys.hive
+ISO/*.png
+__pycache__/
+ISO/__pycache__/
+CODE/login/nul

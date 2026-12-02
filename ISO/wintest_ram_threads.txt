@@ -1,0 +1,97 @@
+kernel base: 0xfffff802ab000000 (rip0=0xfffff802ab69a87f)
+PsActiveProcessHead @ 0xfffff802abf054d0 flink=0xffff8089bb6b8218
+
+[0] EPROCESS=0xffff8089bb6b8040 pid=0x4 img='System'
+  ETHREAD=0xffff8089bb702080 tid=0x8 state=5(Waiting) reason=0(Executive) start=Phase1Initialization w32=Phase1Initialization
+  ETHREAD=0xffff8089bb77c080 tid=0xc state=5(Waiting) reason=0(Executive) start=PopIrpWorkerControl w32=PopIrpWorkerControl
+  ETHREAD=0xffff8089bb78d080 tid=0x10 state=5(Waiting) reason=0(Executive) start=PopIrpWorker w32=PopIrpWorker
+  ETHREAD=0xffff8089bb76b080 tid=0x14 state=5(Waiting) reason=0(Executive) start=PopIrpWorker w32=PopIrpWorker
+  ETHREAD=0xffff8089bb79e080 tid=0x18 state=5(Waiting) reason=0(Executive) start=PopFxStaticWorkPoolThread w32=PopFxStaticWorkPoolThread
+  ETHREAD=0xffff8089bb7af080 tid=0x1c state=5(Waiting) reason=0(Executive) start=PopFxStaticWorkPoolThread w32=PopFxStaticWorkPoolThread
+  ETHREAD=0xffff8089bb828280 tid=0x30 state=5(Waiting) reason=0(Executive) start=ExpWorkQueueManagerThread w32=ExpWorkQueueManagerThread
+  ETHREAD=0xffff8089bb824080 tid=0x34 state=5(Waiting) reason=6(UserRequest) start=ExpWorkerThread w32=ExpWorkerThread
+  ETHREAD=0xffff8089bb813080 tid=0x38 state=5(Waiting) reason=15(WrQueue) start=ExpWorkerFactoryManagerThread w32=ExpWorkerFactoryManagerThread
+  ETHREAD=0xffff8089bb82d080 tid=0x3c state=5(Waiting) reason=5(Suspended) start=KiExecuteDpc w32=KiExecuteDpc
+  ETHREAD=0xffff8089bb714080 tid=0x40 state=5(Waiting) reason=5(Suspended) start=KiExecuteDpc w32=KiExecuteDpc
+  ETHREAD=0xffff8089bb6c9080 tid=0x44 state=5(Waiting) reason=0(Executive) start=KeBalanceSetManager w32=KeBalanceSetManager
+  ETHREAD=0xffff8089bb71c080 tid=0x48 state=5(Waiting) reason=0(Executive) start=KeSwapProcessOrStack w32=KeSwapProcessOrStack
+  ETHREAD=0xffff8089bb71e080 tid=0x4c state=5(Waiting) reason=0(Executive) start=MiRebuildLargePagesThread w32=MiRebuildLargePagesThread
+  ETHREAD=0xffff8089bb6c7080 tid=0x50 state=5(Waiting) reason=8(WrFreePage) start=MiZeroPageThread w32=MiZeroPageThread
+  ETHREAD=0xffff8089bb720080 tid=0x54 state=5(Waiting) reason=18(WrVirtualMemory) start=MiDereferenceSegmentThread w32=MiDereferenceSegmentThread
+  ETHREAD=0xffff8089bb6cb080 tid=0x58 state=5(Waiting) reason=8(WrFreePage) start=MiMappedPageWriter w32=MiMappedPageWriter
+  ETHREAD=0xffff8089bb729080 tid=0x5c state=5(Waiting) reason=8(WrFreePage) start=MiNodeZeroConductor w32=MiNodeZeroConductor
+  ETHREAD=0xffff8089bb88e080 tid=0x60 state=5(Waiting) reason=0(Executive) start=ExpWorkerThread w32=ExpWorkerThread
+  ETHREAD=0xffff8089bb72d080 tid=0x64 state=5(Waiting) reason=8(WrFreePage) start=MiBackgroundZeroNodePages w32=MiBackgroundZeroNodePages
+  ETHREAD=0xffff8089bb740080 tid=0x70 state=5(Waiting) reason=15(WrQueue) start=FsRtlWorkerThread w32=FsRtlWorkerThread
+  ETHREAD=0xffff8089bb742080 tid=0x74 state=5(Waiting) reason=15(WrQueue) start=FsRtlWorkerThread w32=FsRtlWorkerThread
+  ETHREAD=0xffff8089bb74b080 tid=0x78 state=5(Waiting) reason=15(WrQueue) start=ExpWorkerThread w32=ExpWorkerThread
+  ETHREAD=0xffff8089bb80e400 tid=0x7c state=5(Waiting) reason=15(WrQueue) start=ExpWorkerThread w32=ExpWorkerThread
+  ETHREAD=0xffff8089bb784080 tid=0x80 state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb78a080 tid=0x84 state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb795080 tid=0x88 state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb79b080 tid=0x8c state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb7a2080 tid=0x90 state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb7a0080 tid=0x94 state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb7c4080 tid=0x98 state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb7ca080 tid=0x9c state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb7ce080 tid=0xa0 state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb7d7080 tid=0xa4 state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb7db080 tid=0xa8 state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb7d9080 tid=0xac state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb7dd080 tid=0xb0 state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb7e6080 tid=0xb4 state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb7ea080 tid=0xb8 state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb7e8080 tid=0xbc state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb7ec080 tid=0xc0 state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb808080 tid=0xc4 state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb806080 tid=0xc8 state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb80c080 tid=0xcc state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb815080 tid=0xd0 state=5(Waiting) reason=0(Executive) start=EtwpLogger w32=EtwpLogger
+  ETHREAD=0xffff8089bb817080 tid=0xd4 state=5(Waiting) reason=4(DelayExec) start=ExpWorkerThread w32=ExpWorkerThread
+  ETHREAD=0xffff8089bb73c080 tid=0xd8 state=5(Waiting) reason=15(WrQueue) start=ExpWorkerThread w32=ExpWorkerThread
+  ETHREAD=0xffff8089bb746080 tid=0xdc state=5(Waiting) reason=15(WrQueue) start=IopPassiveInterruptRealtimeWorker w32=IopPassiveInterruptRealtimeWorker
+  ETHREAD=0xffff8089bb76d080 tid=0xe0 state=5(Waiting) reason=15(WrQueue) start=IopPassiveInterruptRealtimeWorker w32=IopPassiveInterruptRealtimeWorker
+  ETHREAD=0xffff8089bb76f080 tid=0xe4 state=5(Waiting) reason=15(WrQueue) start=IopPassiveInterruptRealtimeWorker w32=IopPassiveInterruptRealtimeWorker
+  ETHREAD=0xffff8089bb771080 tid=0xe8 state=5(Waiting) reason=15(WrQueue) start=IopPassiveInterruptRealtimeWorker w32=IopPassiveInterruptRealtimeWorker
+  ETHREAD=0xffff8089bb705100 tid=0xec state=5(Waiting) reason=0(Executive) start=0xfffff8023d5dad80 w32=0xfffff8023d5dad80
+  ETHREAD=0xffff8089bb791080 tid=0xf0 state=5(Waiting) reason=6(UserRequest) start=0xfffff8023c971ef0 w32=0xfffff8023c971ef0
+  ETHREAD=0xffff8089bb7bb2c0 tid=0xf4 state=5(Waiting) reason=0(Executive) start=0xfffff8023d68a6d0 w32=0xfffff8023d68a6d0
+  ETHREAD=0xffff8089bbef0040 tid=0xf8 state=5(Waiting) reason=15(WrQueue) start=ExpWorkerThread w32=ExpWorkerThread
+  ETHREAD=0xffff8089bbef1040 tid=0xfc state=5(Waiting) reason=15(WrQueue) start=ExpWorkerThread w32=ExpWorkerThread
+  ETHREAD=0xffff8089bbef2040 tid=0x100 state=5(Waiting) reason=15(WrQueue) start=ExpWorkerThread w32=ExpWorkerThread
+  ETHREAD=0xffff8089bbef3040 tid=0x104 state=5(Waiting) reason=15(WrQueue) start=ExpWorkerThread w32=ExpWorkerThread
+  ETHREAD=0xffff8089bbef4040 tid=0x108 state=5(Waiting) reason=15(WrQueue) start=ExpWorkerThread w32=ExpWorkerThread
+  ETHREAD=0xffff8089bbef5040 tid=0x10c state=5(Waiting) reason=15(WrQueue) start=ExpWorkerThread w32=ExpWorkerThread
+  ETHREAD=0xffff8089bbefa100 tid=0x110 state=5(Waiting) reason=0(Executive) start=0xfffff8023dc91ec0 w32=0xfffff8023dc91ec0
+  ETHREAD=0xffff8089bbedc040 tid=0x114 state=5(Waiting) reason=0(Executive) start=0xfffff8023dc91ec0 w32=0xfffff8023dc91ec0
+  ETHREAD=0xffff8089bb8aa040 tid=0x118 state=5(Waiting) reason=0(Executive) start=0xfffff8023d66a420 w32=0xfffff8023d66a420
+  ETHREAD=0xffff8089bbee5040 tid=0x11c state=5(Waiting) reason=0(Executive) start=0xfffff8023d51bee0 w32=0xfffff8023d51bee0
+  ETHREAD=0xffff8089bbf0a040 tid=0x120 state=5(Waiting) reason=0(Executive) start=0xfffff8023de35194 w32=0xfffff8023de35194
+  ETHREAD=0xffff8089bbf0d040 tid=0x124 state=5(Waiting) reason=15(WrQueue) start=0xfffff8023e62b770 w32=0xfffff8023e62b770
+  ETHREAD=0xffff8089bbf60440 tid=0x128 state=5(Waiting) reason=0(Executive) start=0xfffff8023ecf6f34 w32=0xfffff8023ecf6f34
+  ETHREAD=0xffff8089bd5a0040 tid=0x12c state=5(Waiting) reason=0(Executive) start=0xfffff8023fbfce80 w32=0xfffff8023fbfce80
+  ETHREAD=0xffff8089bd5a1040 tid=0x130 state=5(Waiting) reason=0(Executive) start=0xfffff8023fbe8a60 w32=0xfffff8023fbe8a60
+  ETHREAD=0xffff8089bd5a2040 tid=0x134 state=5(Waiting) reason=0(Executive) start=0xfffff8023fbe8a60 w32=0xfffff8023fbe8a60
+  ETHREAD=0xffff8089bd5b0040 tid=0x138 state=5(Waiting) reason=0(Executive) start=0xfffff8023ce048a0 w32=0xfffff8023ce048a0
+  ETHREAD=0xffff8089bd5b3040 tid=0x13c state=5(Waiting) reason=0(Executive) start=0xfffff8023ea20670 w32=0xfffff8023ea20670
+  ETHREAD=0xffff8089bd5b4040 tid=0x140 state=5(Waiting) reason=0(Executive) start=0xfffff8023ea20670 w32=0xfffff8023ea20670
+  ETHREAD=0xffff8089bd6e3080 tid=0x144 state=5(Waiting) reason=15(WrQueue) start=ExpWorkerThread w32=ExpWorkerThread
+  ETHREAD=0xffff8089bd748040 tid=0x148 state=5(Waiting) reason=8(WrFreePage) start=CcQueueLazyWriteScanThreadForVolume w32=CcQueueLazyWriteScanThreadForVolume
+  ETHREAD=0xffff8089bd749040 tid=0x14c state=5(Waiting) reason=15(WrQueue) start=ExpWorkerThread w32=ExpWorkerThread
+  ETHREAD=0xffff8089bd74a040 tid=0x150 state=5(Waiting) reason=8(WrFreePage) start=CcAsyncReadWorker w32=CcAsyncReadWorker
+  ETHREAD=0xffff8089bd74b040 tid=0x154 state=5(Waiting) reason=8(WrFreePage) start=CcAsyncReadWorker w32=CcAsyncReadWorker
+  ETHREAD=0xffff8089bd74c040 tid=0x158 state=5(Waiting) reason=8(WrFreePage) start=CcAsyncReadWorker w32=CcAsyncReadWorker
+  ETHREAD=0xffff8089bd776040 tid=0x160 state=5(Waiting) reason=8(WrFreePage) start=CcQueueLazyWriteScanThreadForVolume w32=CcQueueLazyWriteScanThreadForVolume
+  ETHREAD=0xffff8089bd788040 tid=0x164 state=5(Waiting) reason=8(WrFreePage) start=CcAsyncReadWorker w32=CcAsyncReadWorker
+  ETHREAD=0xffff8089bd789040 tid=0x168 state=5(Waiting) reason=8(WrFreePage) start=CcAsyncReadWorker w32=CcAsyncReadWorker
+  ETHREAD=0xffff8089bd78a040 tid=0x16c state=5(Waiting) reason=8(WrFreePage) start=CcAsyncReadWorker w32=CcAsyncReadWorker
+  ETHREAD=0xffff8089bd787040 tid=0x170 state=5(Waiting) reason=15(WrQueue) start=ExpWorkerThread w32=ExpWorkerThread
+  ETHREAD=0xffff8089bd772040 tid=0x174 state=5(Waiting) reason=15(WrQueue) start=ExpWorkerThread w32=ExpWorkerThread
+  ETHREAD=0xffff8089bd773040 tid=0x178 state=5(Waiting) reason=15(WrQueue) start=ExpWorkerThread w32=ExpWorkerThread
+  ETHREAD=0xffff8089bd78b040 tid=0x17c state=5(Waiting) reason=15(WrQueue) start=ExpWorkerThread w32=ExpWorkerThread
+  ETHREAD=0xffff8089bd78c040 tid=0x180 state=5(Waiting) reason=15(WrQueue) start=ExpWorkerThread w32=ExpWorkerThread
+
+[1] EPROCESS=0xffff8089bb731080 pid=0x68 img='Registry'
+  ETHREAD=0xffff8089bb73a080 tid=0x6c state=5(Waiting) reason=0(Executive) start=CmpDummyThreadRoutine w32=CmpDummyThreadRoutine
+
+total processes: 2

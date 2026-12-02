@@ -3,9 +3,19 @@
 # INSTALL/build_installer.sh —— 构建 DeshabOS 安装器 Hybrid ISO（BIOS + UEFI）
 #
 # 产物：
-#   INSTALL/installer/bzImage            最简安装内核（内置有线网卡/NVMe/AHCI/USB）
-#   INSTALL/installer/initrd.gz          busybox initramfs（含 init / udhcpc.script）
-#   INSTALL/deshab-installer.iso         grub-mkrescue 生成的混合镜像
+#   INSTALL/installer/bzImage            最简安装内核（内置 virtio/NVMe/AHCI/USB，无网络栈）
+#   INSTALL/installer/initrd.gz          busybox initramfs（图形安装器 + 文本后备）
+#   ISO/deshab-installer.iso             grub-mkrescue 生成的混合镜像
+#
+# 安装方式 = 直接复制：宿主机（ISO/run_installer.bat）把本文件夹里的每个
+# deshab-*.img 以**只读 virtio-blk 磁盘**直通进 guest（serial=文件名），
+# 安装器按文件名列出镜像源，把选中的磁盘直接复制到目标磁盘，全程不联网。
+# （不用 9p/virtio-fs：Windows 版 QEMU 11.0.0 未启用 fsdev，
+#   -fsdev local 报 "fsdev support is disabled"。）
+#
+# 启动后默认进入自绘 framebuffer 图形安装器（installer/gui，Go 静态程序）；
+# 没有 framebuffer 或显式传 installer.console=serial 时回退到文本安装器
+# （installer/initramfs/init.text）。
 #
 # 用法（WSL 内）：
 #   bash INSTALL/build_installer.sh
@@ -26,7 +36,7 @@ LINUX_SRC="${LINUX_SRC:-$HOME/linux-6.6-installer}"
 OUT_DIR="$SCRIPT_DIR/installer"
 ISOTREE="$SCRIPT_DIR/.isotree"
 INITRAMFS_SRC="$SCRIPT_DIR/installer/initramfs"
-ISO_OUT="$SCRIPT_DIR/deshab-installer.iso"
+ISO_OUT="$REPO_ROOT/ISO/deshab-installer.iso"
 BUSYBOX_URL="https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox"
 BUSYBOX_CACHE="$REPO_ROOT/CODE/linux/.cache/busybox"
 
@@ -64,21 +74,17 @@ fi
 
 STAGE="$SCRIPT_DIR/.build/initramfs"
 rm -rf "$STAGE"
-mkdir -p "$STAGE/bin" "$STAGE/etc/ssl/certs" "$STAGE/dev" "$STAGE/proc" "$STAGE/sys" "$STAGE/tmp"
+mkdir -p "$STAGE/bin" "$STAGE/dev" "$STAGE/proc" "$STAGE/sys" "$STAGE/tmp"
 cp "$BUSYBOX" "$STAGE/bin/busybox"
 chmod +x "$STAGE/bin/busybox"
-cp "$INITRAMFS_SRC/init" "$STAGE/init"
-cp "$INITRAMFS_SRC/udhcpc.script" "$STAGE/etc/udhcpc.script"
-chmod +x "$STAGE/init" "$STAGE/etc/udhcpc.script"
+cp "$INITRAMFS_SRC/init"      "$STAGE/init"
+cp "$INITRAMFS_SRC/init.text" "$STAGE/init.text"
+chmod +x "$STAGE/init" "$STAGE/init.text"
 
-log "编译静态下载器 dl（busybox TLS 不可用）..."
-( cd "$SCRIPT_DIR/installer/dl" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-    go build -trimpath -ldflags '-s -w' -o "$STAGE/bin/dl" . ) || die "dl 构建失败"
-chmod +x "$STAGE/bin/dl"
-
-CA_BUNDLE="${CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}"
-[ -f "$CA_BUNDLE" ] || die "缺少 CA 证书包: $CA_BUNDLE"
-cp "$CA_BUNDLE" "$STAGE/etc/ssl/certs/ca-certificates.crt"
+log "编译图形安装器（Go 静态，framebuffer 自绘，virtio-blk 镜像直通复制）..."
+( cd "$SCRIPT_DIR/installer/gui" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -trimpath -ldflags '-s -w' -o "$STAGE/bin/installer-gui" . ) || die "图形安装器构建失败"
+chmod +x "$STAGE/bin/installer-gui"
 
 log "生成 initramfs ..."
 GEN_INIT_CPIO="$LINUX_SRC/usr/gen_init_cpio"
@@ -90,9 +96,6 @@ fi
 SPEC="$SCRIPT_DIR/.build/initramfs.spec"
 {
     echo "dir /bin 755 0 0"
-    echo "dir /etc 755 0 0"
-    echo "dir /etc/ssl 755 0 0"
-    echo "dir /etc/ssl/certs 755 0 0"
     echo "dir /dev 755 0 0"
     echo "dir /proc 755 0 0"
     echo "dir /sys 755 0 0"
@@ -101,12 +104,11 @@ SPEC="$SCRIPT_DIR/.build/initramfs.spec"
     echo "nod /dev/null 666 0 0 c 1 3"
     echo "nod /dev/ttyS0 600 0 0 c 4 64"
     echo "file /init $STAGE/init 755 0 0"
-    echo "file /etc/udhcpc.script $STAGE/etc/udhcpc.script 755 0 0"
-    echo "file /etc/ssl/certs/ca-certificates.crt $STAGE/etc/ssl/certs/ca-certificates.crt 644 0 0"
+    echo "file /init.text $STAGE/init.text 755 0 0"
     echo "file /bin/busybox $STAGE/bin/busybox 755 0 0"
-    echo "file /bin/dl $STAGE/bin/dl 755 0 0"
-    for app in sh mount umount mkdir rm cat ls ip udhcpc wget sed grep awk sort head tail \
-               wc dd sha256sum gzip mdev poweroff reboot sleep clear tr cut basename printf \
+    echo "file /bin/installer-gui $STAGE/bin/installer-gui 755 0 0"
+    for app in sh mount umount mkdir rm cat ls sed grep awk sort head tail \
+               wc dd mdev poweroff reboot sleep clear tr cut basename printf \
                dmesg sync stty; do
         echo "slink /bin/$app /bin/busybox 777 0 0"
     done
@@ -131,30 +133,38 @@ terminal_output console serial
 set timeout=10
 set default=0
 
+# BIOS 下必须有 bootloader 设置的 VBE 模式才会出现 /dev/fb0（vesafb）；
+# UEFI 下同样保留 GOP framebuffer。没有 framebuffer 时 /init 自动回退文本安装器。
+insmod all_video
+set gfxmode=1024x768x32,auto
+set gfxpayload=keep
+
 # console= 的顺序决定"首选控制台"（最后一个 = 首选）：/dev/console 会
 # 指向它。真机没有串口时，若 ttyS0 是首选，/init 的 echo/read 全部写到
 # 不存在的串口 —— 屏幕上只剩内核日志，随后静默关机（表现为"卡在内核"）。
 # 因此默认项把 tty0 放最后；串口项反过来并显式告诉 /init 用串口做交互。
-menuentry "DeshabOS Installer (VGA console)" {
-    linux /boot/bzImage console=ttyS0,115200 console=tty0
+menuentry "DeshabOS Installer (graphical, local image)" {
+    linux /boot/bzImage console=ttyS0,115200 console=tty0 vga=792
     initrd /boot/initrd.gz
 }
 
-menuentry "DeshabOS Installer (serial console, 115200)" {
-    linux /boot/bzImage console=tty0 console=ttyS0,115200 installer.console=serial
+menuentry "DeshabOS Installer (text, VGA console)" {
+    linux /boot/bzImage console=ttyS0,115200 console=tty0 vga=792 installer.console=text
     initrd /boot/initrd.gz
 }
 
-menuentry "DeshabOS Installer (指定镜像 URL，测试用)" {
-    linux /boot/bzImage console=ttyS0,115200 console=tty0 installer.url=
+menuentry "DeshabOS Installer (text, serial console 115200)" {
+    linux /boot/bzImage console=tty0 console=ttyS0,115200 vga=792 installer.console=serial
     initrd /boot/initrd.gz
 }
 EOF
 
 log "grub-mkrescue ..."
-rm -f "$ISO_OUT"
+mkdir -p "$REPO_ROOT/ISO"
+rm -f "$ISO_OUT" "$SCRIPT_DIR/deshab-installer.iso"
 grub-mkrescue -o "$ISO_OUT" "$ISOTREE" -- -volid DESHAB_INSTALL >/dev/null 2>&1 \
     || die "grub-mkrescue 失败"
 
 log "完成：$ISO_OUT ($(du -h "$ISO_OUT" | cut -f1))"
+log "本地安装：双击 ISO/run_installer.bat（本文件夹的 deshab-*.img 只读直通，装进 deshab-target.img）"
 log "写 U 盘：Rufus（DD 模式）或  dd if=$ISO_OUT of=/dev/sdX bs=4M conv=fsync"

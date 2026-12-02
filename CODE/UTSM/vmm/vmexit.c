@@ -1101,8 +1101,15 @@ static void win_trace_record(u64 rip) {
     g_win_trace_steps++;
 }
 
+/* 这套 TF 单步只用于手工取证：单步跨过 OVMF 的 CR0/EFER/分页切换会产生
+ * 瞬时非法 guest state，下一次 vmresume 以 "VM entry with invalid guest
+ * state" (WIN-E36) 失败，Windows guest 直接死在桥接之后。默认关闭；
+ * 需要重新取证时把它改成 1。 */
+static int g_win_trace_enable;
+
 static void win_trace_arm(void) {
     struct vm_vcpu *v = vm_vcpu_active();
+    if (!g_win_trace_enable) return;
     if (!v || v->id != 0 || g_win_trace_armed_mtf) return;
     /* 已经倒过一次就不再挂：dump 是一次性的，重复挂载会让 guest 无限单步。 */
     if (g_win_trace_dumped) return;
@@ -2169,7 +2176,8 @@ int vmexit_dispatch(void) {
                 log_hex64("[WINW] rip=", rip);
             }
         }
-        if (g_win_trace_arm && !g_win_trace_armed_mtf && !g_win_trace_dumped &&
+        if (g_win_trace_enable && g_win_trace_arm &&
+            !g_win_trace_armed_mtf && !g_win_trace_dumped &&
             rip >= 0x10000000ULL &&
             !(rip >= 0x3E000000ULL && rip < 0x40000000ULL) &&
             !(rip >= 0x140000000ULL && rip < 0x140002000ULL)) {
@@ -2477,6 +2485,7 @@ int vmexit_dispatch(void) {
                 log_hex64("[WIN] tick vcpu=", tick_vcpu ? tick_vcpu->id : 0);
                 log_hex64("[WIN] tick rip=", rip);
             }
+            ticks++;
             if (ticks == 0 || (rip == 0x3FF69B27ULL && ticks < 14)) {
                 u64 hhdm = g_hhdm_request.response ?
                            g_hhdm_request.response->offset : 0;

@@ -287,7 +287,7 @@ static void ahci_fill_write_fis(u8 *fis, u64 lba, u32 count) {
 
 static int ahci_read_blocks_internal(u32 port, ahci_cmd_header *hdr, struct dkm_dma_buffer *table, struct dkm_dma_buffer *data, u64 lba, u32 count, void *buffer) {
     if (!buffer || count == 0) return -1;
-    if (count > 8) return -2;
+    if (count > 16) return -2;
     u32 base = HBA_PORT_BASE + port * HBA_PORT_SIZE;
     ahci_cmd_table *tbl = (ahci_cmd_table *)table->virt;
     u32 bytes = count * 512;
@@ -330,7 +330,7 @@ static int ahci_read_blocks_internal(u32 port, ahci_cmd_header *hdr, struct dkm_
 
 static int ahci_write_blocks_internal(u32 port, ahci_cmd_header *hdr, struct dkm_dma_buffer *table, struct dkm_dma_buffer *data, u64 lba, u32 count, const void *buffer) {
     if (!buffer || count == 0) return -1;
-    if (count > 8) return -2;
+    if (count > 16) return -2;
     u32 base = HBA_PORT_BASE + port * HBA_PORT_SIZE;
     ahci_cmd_table *tbl = (ahci_cmd_table *)table->virt;
     u32 bytes = count * 512;
@@ -404,10 +404,17 @@ static int ahci_block_read(void *ctx, u64 lba, u32 count, void *buffer) {
     (void)ctx;
     if (g_ready_port == 0xffffffffu || !g_cmd_header) return -1;
     DKM_STAT_INC(ahci_block_reads);
-    log_hex("[ahci] block_read lba=", lba);
-    log_hex("[ahci] block_read count=", count);
+    /* 每次 4KiB 一读都打两行串口会把 Windows Guest 启动拖慢几十秒，
+     * 这里只保留前 16 次和错误路径的日志。 */
+    static u32 read_logs;
+    int log_it = 0;
+    if (read_logs < 16) { read_logs++; log_it = 1; }
+    if (log_it) {
+        log_hex("[ahci] block_read lba=", lba);
+        log_hex("[ahci] block_read count=", count);
+    }
     while (count > 0) {
-        u32 chunk = count > 8 ? 8 : count;
+        u32 chunk = count > 16 ? 16 : count;
         int status = ahci_read_blocks_internal(g_ready_port, g_cmd_header, &g_cmd_table, &g_data, lba, chunk, buffer);
         if (status != 0) return status;
         lba += chunk;
@@ -430,7 +437,7 @@ static int ahci_block_write(void *ctx, u64 lba, u32 count, const void *buffer) {
         ahci_start_port(g_ready_port);
     }
     while (count > 0) {
-        u32 chunk = count > 8 ? 8 : count;
+        u32 chunk = count > 16 ? 16 : count;
         int status = ahci_write_blocks_internal(g_ready_port, g_cmd_header, &g_cmd_table, &g_data, lba, chunk, buffer);
         if (status != 0) return status;
         lba += chunk;
@@ -479,8 +486,10 @@ static int ahci_identify_port(u32 port, const struct dkm_dma_api *dma) {
     if (dma->alloc_pages(1, 256, 0x100000000ULL, &table) != 0) return -4;
     /* BUG-20260730-022: DMA data buffer must hold at least 8 sectors (4096B)
 	 * for ahci_block_write chunked DMA.  512B caused 3584B out-of-bounds
-	 * overwrite of adjacent kernel data on real hardware. */
-	if (dma->alloc_pages(1, 8192, 0x100000000ULL, &data) != 0) return -5;
+	 * overwrite of adjacent kernel data on real hardware.
+	 * 2026-11 起改成 4 页（16KiB）以支持 16 扇区（8KiB）单命令读写，
+	 * 减少 Windows Guest 启动时的 AHCI 命令次数。 */
+	if (dma->alloc_pages(4, 8192, 0x100000000ULL, &data) != 0) return -5;
 
     /* P0 验证: DMA 缓冲区物理地址必须在 4GB 以下。
      * AHCI 控制器 8086:2922 只支持 32 位 DMA，

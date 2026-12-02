@@ -1,0 +1,158 @@
+#!/bin/busybox sh
+#
+# DeshabOS Installer —— 文本安装器（图形安装器的后备路径）
+#
+# 流程：挂载伪文件系统 → 枚举镜像源磁盘（宿主机只读 virtio-blk 直通，
+#       serial=文件名）→ 选镜像 → 选目标盘（二次确认）→ 复制写盘 → 关机
+#
+# 安装器不联网：镜像来自 ISO/run_installer.bat 以 readonly virtio-blk 接入的
+# 宿主机 deshab-*.img 文件。
+#
+# 设计：任何致命错误打印 INSTALLER-E## 后关机，绝不带病继续。
+
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+umask 022
+
+fatal() {
+    echo
+    echo "=============================================="
+    echo " INSTALLER-$1  $2"
+    echo " 安装已中止，15 秒后关机。"
+    echo "=============================================="
+    sleep 15
+    poweroff -f
+}
+
+msg() { echo "[installer] $*"; }
+
+# ---------- 1. 伪文件系统 ----------
+mount -t proc     none /proc   2>/dev/null
+mount -t sysfs    none /sys    2>/dev/null
+mount -t devtmpfs none /dev    2>/dev/null
+mkdir -p /dev/pts /tmp
+mount -t devpts none /dev/pts 2>/dev/null
+mount -t tmpfs  none /tmp      2>/dev/null
+mdev -s 2>/dev/null
+
+CMDLINE=$(cat /proc/cmdline 2>/dev/null)
+arg() { echo "$CMDLINE" | tr ' ' '\n' | sed -n "s/^$1=//p" | head -n1; }
+
+# ---------- 1.5 控制台 ----------
+# 脚本的 echo / read 必须落到真实存在的设备上：真机没有串口时
+# /dev/console 指向 ttyS0，界面全丢且 read 直接失败（随后静默关机，
+# 看起来就是"卡在内核日志最后一行"）。默认用 VT（tty0），只有 GRUB
+# 的串口项显式传 installer.console=serial 时才用串口。
+CONSEL=$(arg installer.console)
+if [ "$CONSEL" = "serial" ]; then
+    CON=/dev/ttyS0
+else
+    CON=/dev/tty0
+fi
+[ -c "$CON" ] || CON=/dev/console
+exec >"$CON" 2>&1 <"$CON"
+
+clear 2>/dev/null
+echo "=============================================="
+echo "        DeshabOS Installer (text)"
+echo "=============================================="
+
+# ---------- 2. 镜像源清单 ----------
+# 宿主机把每个 deshab-*.img 以只读 virtio-blk 接入，文件名写在 serial。
+: > /tmp/imgs
+for d in /sys/block/vd*; do
+    [ -e "$d" ] || continue
+    [ "$(cat "$d/ro" 2>/dev/null)" = "1" ] || continue
+    ser=$(cat "$d/serial" 2>/dev/null | tr -d ' \n')
+    case "$ser" in
+        *.img) ;;
+        *) continue ;;
+    esac
+    [ "$ser" = "deshab-target.img" ] && continue
+    sz=$(( $(cat "$d/size" 2>/dev/null || echo 0) * 512 ))
+    [ "$sz" -gt 0 ] || continue
+    echo "$sz ${d#/sys/block/} $ser" >> /tmp/imgs
+done
+[ -s /tmp/imgs ] || fatal E18 "没有发现镜像磁盘（请确认 run_installer.bat 已把本文件夹的 deshab-*.img 以只读磁盘接入虚拟机）"
+
+echo
+echo "可用镜像："
+N=0
+while read -r SZ DEV SER; do
+    N=$((N + 1))
+    printf "  [%d] %-24s %6s GiB  (/dev/%s)\n" "$N" "$SER" "$(( SZ / 1024 / 1024 / 1024 ))" "$DEV"
+done < /tmp/imgs
+echo
+printf "请输入镜像编号（回车选第一个，共 $N 个）: "
+read SEL <"$CON"
+[ -n "$SEL" ] || SEL=1
+SRCDEV=$(awk -v n="$SEL" 'NR==n{print $2}' /tmp/imgs)
+SRCSER=$(awk -v n="$SEL" 'NR==n{print $3}' /tmp/imgs)
+[ -n "$SRCDEV" ] || fatal E18 "镜像编号无效: $SEL"
+SRC="/dev/$SRCDEV"
+SRCSZ=$(awk -v d="$SRCDEV" '$2==d{print $1}' /tmp/imgs)
+NEED_SECTORS=$(( (SRCSZ + 511) / 512 ))
+msg "源镜像: $SRCSER ($SRC, $SRCSZ 字节)"
+
+# ---------- 3. 选择目标盘 ----------
+echo
+echo "可用磁盘："
+echo "  名称            容量      型号 / 可移动"
+for d in /sys/block/*; do
+    n=$(basename "$d")
+    case "$n" in
+        loop*|ram*|zram*|sr*|dm-*|md*|fd*) continue ;;
+    esac
+    # 只读磁盘是镜像源，不能作为写入目标
+    [ "$(cat "$d/ro" 2>/dev/null)" = "1" ] && continue
+    sz=$(cat "$d/size" 2>/dev/null) || continue
+    [ "$sz" -gt 0 ] || continue
+    gib=$(( sz * 512 / 1024 / 1024 / 1024 ))
+    model=$(cat "$d/device/model" 2>/dev/null | sed 's/ *$//')
+    rem=$(cat "$d/removable" 2>/dev/null)
+    [ "$rem" = "1" ] && model="$model (可移动)"
+    printf "  /dev/%-11s %5s GiB  %s\n" "$n" "$gib" "$model"
+done
+echo
+printf "请输入目标磁盘名（例如 sda 或 nvme0n1，直接回车取消）: "
+read TGT <"$CON"
+[ -n "$TGT" ] || fatal E05 "用户取消"
+
+TGT=${TGT#/dev/}
+[ -b "/dev/$TGT" ] || fatal E06 "/dev/$TGT 不是块设备"
+TSZ=$(cat "/sys/block/$TGT/size" 2>/dev/null)
+[ -n "$TSZ" ] || fatal E07 "无法读取 /dev/$TGT 容量（可能是分区而非整盘）"
+if [ "$TSZ" -lt "$NEED_SECTORS" ]; then
+    fatal E08 "/dev/$TGT 只有 $(( TSZ * 512 / 1024 / 1024 / 1024 ))GiB，镜像需要 $(( SRCSZ / 1024 / 1024 / 1024 ))GiB"
+fi
+
+echo
+echo "************************* 警告 *************************"
+echo " /dev/$TGT 上的分区表与全部数据将被永久抹除，且无法恢复。"
+echo " 即将把 $SRCSER 直接复制到 /dev/$TGT。"
+echo "********************************************************"
+printf "确认请输入大写 YES: "
+read ANS <"$CON"
+[ "$ANS" = "YES" ] || fatal E09 "未确认，已取消"
+
+# ---------- 4. 复制写盘 ----------
+msg "开始复制（$(( SRCSZ / 1024 / 1024 )) MiB，可能需要数分钟）..."
+dd if="$SRC" of="/dev/$TGT" bs=4M 2>/dev/null &
+DDPID=$!
+while kill -0 "$DDPID" 2>/dev/null; do
+    sleep 5
+    kill -0 "$DDPID" 2>/dev/null || break
+    WB=$(awk '/^write_bytes/{print $2}' "/proc/$DDPID/io" 2>/dev/null)
+    [ -n "$WB" ] && msg "已写入 $(( WB / 1024 / 1024 )) / $(( SRCSZ / 1024 / 1024 )) MiB"
+done
+wait "$DDPID" || fatal E12 "复制失败（dd 非零退出）"
+sync
+msg "复制完成，共 $SRCSZ 字节"
+echo
+echo "=============================================="
+echo " DeshabOS 安装完成（$SRCSER）"
+echo " 请移除安装介质并重启，UEFI 固件会从目标盘引导"
+echo " BOOTX64.EFI -> utsm.elf"
+echo "=============================================="
+sleep 8
+poweroff -f

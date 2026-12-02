@@ -36,7 +36,9 @@ $mods = @(
 $imgPath = Join-Path $here "esp.img"
 if (-not $SkipEsp) {
     Write-Host "[demo] 生成内嵌 FAT32 卷（WSL: mkfs.vfat + mcopy）..."
-    wsl -e bash -c "sed -i 's/\r$//' /mnt/d/Code/Deshab/INSTALL/demo/build_esp.sh && bash /mnt/d/Code/Deshab/INSTALL/demo/build_esp.sh" | Out-Null
+    $repoWsl = (Resolve-Path -LiteralPath (Join-Path $here '..\..')).Path
+    $repoWsl = '/mnt/' + $repoWsl[0].ToString().ToLower() + ($repoWsl.Substring(2) -replace '\\','/')
+    wsl -e bash -c "sed -i 's/\r$//' $repoWsl/INSTALL/demo/build_esp.sh && bash $repoWsl/INSTALL/demo/build_esp.sh" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "DEMO-E03 esp.img 生成失败" }
 }
 if (-not (Test-Path $imgPath)) { throw "DEMO-E04 esp.img 缺失" }

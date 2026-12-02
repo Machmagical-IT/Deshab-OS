@@ -743,7 +743,7 @@ i64 linux_compat_ap_dispatch(u32 op, const u64 *args, u32 nargs) {
  * 不依赖 fat32_io.h 的整文件 256KB 缓冲，可处理 MB 级 .so。
  *
  * 路径假设：build.ps1 把 SYSTEM/ 打包为 FAT32 根，因此 Windows
- * D:\Code\Deshab\SYSTEM\lib\ 在 FAT32 上对应根目录下的 "lib/" 子目录。
+ * 仓库里的 SYSTEM/lib/ 在 FAT32 上对应根目录下的 "lib/" 子目录。
  */
 
 /* 把内存中已有数据按 pool 容量分块推送到 Linux 文件。

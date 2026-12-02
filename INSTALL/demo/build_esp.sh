@@ -5,7 +5,7 @@
 # 不修改 SYSTEM/ 源文件；FUCK 只在临时副本末尾追加演示覆盖段。
 set -e
 
-ROOT=/mnt/d/Code/Deshab
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SRC=$ROOT/SYSTEM/ESP
 STAGE=$ROOT/.build_tmp/demo_esp
 IMG=$ROOT/INSTALL/demo/esp.img
