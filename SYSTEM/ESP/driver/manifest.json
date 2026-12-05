@@ -226,6 +226,14 @@
           "required": false,
           "depends": ["pci"],
           "provides": ["audio", "hda"]
+        },
+        {
+          "name": "heap",
+          "path": "driver/heap/heap.drv",
+          "class": "misc",
+          "required": false,
+          "depends": [],
+          "provides": ["mm.heap"]
         }
       ]
     },
