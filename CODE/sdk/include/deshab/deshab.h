@@ -21,6 +21,8 @@
 #include "serial.h"
 #include "tsc.h"
 #include "string.h"
+#include "releasepool.h"
+#include "malloc.h"
 
 /* ---- ABI 层 ---- */
 #include "kernel_api.h"

@@ -205,6 +205,7 @@ selftest含runqueue O(1)、block/wake、看门狗负向测试（demo_fault=1检�
 | M3 网络可用 | Phase 2+3 | DHCP+UDP收发 |
 | M4 多任务调度 | Phase 7 | SAS-R0-PCQ多任务 |
 | M5 容错恢复 | Phase 8+9 | DRR checkpoint/rollback+真实加密 |
+| M6 内存/运行时模块化 | D6 | heap.drv（srv.mm.*）+ malloc shim + releasepool 经总线；增长经现有 dma.alloc_pages（OOM 莲花 panic，SAS-R0 可接受） |
 
 ---
 

@@ -18,6 +18,15 @@
 #   make CC=clang-15 LD=ld.lld-15 PYTHON=python3
 #   make PACK="sudo bash"        # pack command prefix (default: sudo bash)
 
+# GNU make predefines CC=cc (origin 'default'); '?=' won't override that, so a
+# bare `make` would run GCC, which rejects clang's -target. Force the LLVM
+# toolchain unless the user overrides CC/LD (env or command line).
+ifeq ($(origin CC),default)
+CC := clang
+endif
+ifeq ($(origin LD),default)
+LD := ld.lld
+endif
 CC      ?= clang
 LD      ?= ld.lld
 PYTHON  ?= python3
@@ -44,15 +53,39 @@ DRV_FLAGS := -target x86_64-unknown-none -std=c11 -ffreestanding -fno-builtin \
              -I $(UTSM_INC) -O2
 
 DRV_SRCS := CODE/DKM/console_fb/console_fb.c:SYSTEM/ESP/driver/console/console_fb.drv \
+            CODE/DKM/timer/timer.c:SYSTEM/ESP/driver/platform/timer.drv \
+            CODE/DKM/acpi/acpi.c:SYSTEM/ESP/driver/platform/acpi.drv \
             CODE/DKM/apic/apic.c:SYSTEM/ESP/driver/platform/apic.drv \
+            CODE/DKM/pci/pci.c:SYSTEM/ESP/driver/bus/pci.drv \
+            CODE/DKM/ahci/ahci.c:SYSTEM/ESP/driver/block/ahci.drv \
             CODE/DKM/nvme/nvme.c:SYSTEM/ESP/driver/block/nvme.drv \
             CODE/DKM/ehci/ehci.c:SYSTEM/ESP/driver/block/ehci.drv \
             CODE/DKM/xhci/xhci.c:SYSTEM/ESP/driver/block/xhci.drv \
+            CODE/DKM/bootfs/bootfs.c:SYSTEM/ESP/driver/fs/bootfs.drv \
+            CODE/DKM/vfs/vfs.c:SYSTEM/ESP/driver/fs/vfs.drv \
+            CODE/DKM/fat32/fat32.c:SYSTEM/ESP/driver/fs/fat32.drv \
+            CODE/DKM/ext4/ext4.c:SYSTEM/ESP/driver/fs/ext4.drv \
+            CODE/DKM/devfs/devfs.c:SYSTEM/ESP/driver/fs/devfs.drv \
             CODE/DKM/e1000/e1000.c:SYSTEM/ESP/driver/net/e1000.drv \
             CODE/DKM/virtio_net/virtio_net.c:SYSTEM/ESP/driver/net/virtio_net.drv \
-            CODE/DKM/ath9k/ath9k.c:SYSTEM/ESP/driver/net/ath9k.drv
+            CODE/DKM/mt7920/mt7920.c:SYSTEM/ESP/driver/net/mt7920.drv \
+            CODE/DKM/wlan/wlan.c:SYSTEM/ESP/driver/net/wlan.drv \
+            CODE/DKM/netman/netman.c:SYSTEM/ESP/driver/net/netman.drv \
+            CODE/DKM/ps2kbd/ps2kbd.c:SYSTEM/ESP/driver/input/ps2kbd.drv \
+            CODE/DKM/ps2mouse/ps2mouse.c:SYSTEM/ESP/driver/input/ps2mouse.drv \
+            CODE/DKM/hda/hda.c:SYSTEM/ESP/driver/hda/hda.drv \
+            CODE/DKM/shell/shell.c:SYSTEM/ESP/driver/session/shell.drv \
+            CODE/DKM/login/login.c:SYSTEM/ESP/driver/session/login.drv \
+            CODE/DKM/session/session.c:SYSTEM/ESP/driver/session/session.drv \
+            CODE/cmd/main.c:SYSTEM/ESP/driver/session/cmd.drv \
+            CODE/DKM/heap/heap.c:SYSTEM/ESP/driver/heap/heap.drv
 
+# Multi-source drivers (ath9k/firstinit/desktop/zts) get explicit rules below.
 DRV_OUTS := $(foreach s,$(DRV_SRCS),$(ROOT)/$(word 2,$(subst :, ,$(s))))
+DRV_OUTS += $(ROOT)/SYSTEM/ESP/driver/net/ath9k.drv \
+            $(ROOT)/SYSTEM/ESP/driver/session/firstinit.drv \
+            $(ROOT)/SYSTEM/ESP/driver/session/desktop.drv \
+            $(ROOT)/SYSTEM/ESP/driver/misc/zts.drv
 
 .PHONY: all both dev release realtest ne kernels apps drivers \
         inject-dev inject-release inject-realtest inject-ne \
@@ -89,11 +122,65 @@ apps:
 
 drivers: $(DRV_OUTS)
 
-$(ROOT)/SYSTEM/ESP/driver/%.drv: $(ROOT)/CODE/DKM/%.c
-	@mkdir -p $(dir $@) $(BTMP)
-	@echo "[build] DKM driver: $< -> $@"
-	$(CC) $(DRV_FLAGS) -c $< -o $(BTMP)/$(notdir $<).o
-	$(LD) -r -o $@ $(BTMP)/$(notdir $<).o
+# Each DRV_SRCS entry is SRC:DST; generate one explicit rule per pair so the
+# source directory need not match the output directory (e.g. console_fb/ ->
+# console/, ahci/ -> block/). The old single '%' pattern assumed they matched.
+define DRV_RULE
+$(ROOT)/$(2): $(ROOT)/$(1)
+	@mkdir -p $$(dir $$@) $(BTMP)
+	@echo "[build] DKM driver: $$< -> $$@"
+	$(CC) $(DRV_FLAGS) -c $$< -o $(BTMP)/$$(subst /,_,$(1)).o
+	$(LD) -r -o $$@ $(BTMP)/$$(subst /,_,$(1)).o
+endef
+
+$(foreach e,$(DRV_SRCS),$(eval $(call DRV_RULE,$(word 1,$(subst :, ,$(e))),$(word 2,$(subst :, ,$(e))))))
+
+# ---- Multi-source drivers: compile each TU, then ld -r into one .drv ----
+ATH9K_SRCS := CODE/DKM/ath9k/ath9k.c CODE/DKM/ath9k/wpa2_crypto.c
+ATH9K_OBJS := $(addprefix $(BTMP)/ath9k_,$(notdir $(patsubst %.c,%.o,$(ATH9K_SRCS))))
+$(ATH9K_OBJS): $(BTMP)/ath9k_%.o: $(ROOT)/CODE/DKM/ath9k/%.c
+	@mkdir -p $(BTMP)
+	$(CC) $(DRV_FLAGS) -c $< -o $@
+$(ROOT)/SYSTEM/ESP/driver/net/ath9k.drv: $(ATH9K_OBJS)
+	@mkdir -p $(dir $@)
+	$(LD) -r -o $@ $(ATH9K_OBJS)
+
+FIRSTINIT_SRCS := CODE/DKM/firstinit/firstinit.c CODE/DKM/firstinit/disk_grow.c
+FIRSTINIT_OBJS := $(addprefix $(BTMP)/firstinit_,$(notdir $(patsubst %.c,%.o,$(FIRSTINIT_SRCS))))
+$(FIRSTINIT_OBJS): $(BTMP)/firstinit_%.o: $(ROOT)/CODE/DKM/firstinit/%.c
+	@mkdir -p $(BTMP)
+	$(CC) $(DRV_FLAGS) -c $< -o $@
+$(ROOT)/SYSTEM/ESP/driver/session/firstinit.drv: $(FIRSTINIT_OBJS)
+	@mkdir -p $(dir $@)
+	$(LD) -r -o $@ $(FIRSTINIT_OBJS)
+
+DESKTOP_SRCS := CODE/desktop/appreg.c CODE/desktop/aqua_draw.c CODE/desktop/apps_builtin.c \
+                CODE/desktop/ascii_font.c CODE/desktop/blit.c CODE/desktop/compositor.c \
+                CODE/desktop/dock.c CODE/desktop/f32io.c CODE/desktop/files.c \
+                CODE/desktop/glass.c CODE/desktop/guest_banner.c CODE/desktop/input.c \
+                CODE/desktop/launcher.c CODE/desktop/launchpad.c CODE/desktop/lxc.c \
+                CODE/desktop/main.c CODE/desktop/menubar.c CODE/desktop/motion.c \
+                CODE/desktop/pages.c CODE/desktop/prank.c CODE/desktop/shell.c \
+                CODE/desktop/taskbar.c CODE/desktop/textures.c CODE/desktop/wallpaper.c \
+                CODE/desktop/wallpaper_data.c CODE/desktop/wm.c CODE/desktop/zhfont.c
+DESKTOP_OBJS := $(addprefix $(BTMP)/desktop_,$(notdir $(patsubst %.c,%.o,$(DESKTOP_SRCS))))
+$(DESKTOP_OBJS): $(BTMP)/desktop_%.o: $(ROOT)/CODE/desktop/%.c
+	@mkdir -p $(BTMP)
+	$(CC) $(DRV_FLAGS) -c $< -o $@
+$(ROOT)/SYSTEM/ESP/driver/session/desktop.drv: $(DESKTOP_OBJS)
+	@mkdir -p $(dir $@)
+	$(LD) -r -o $@ $(DESKTOP_OBJS)
+
+ZTS_SRCS := CODE/DKM/zts/zts_api.c CODE/DKM/zts/zts_elf.c CODE/DKM/zts/zts_module.c \
+            CODE/DKM/zts/zts_hotupdate.c CODE/DKM/zts/zts_store.c CODE/DKM/zts/zts_selftest.c \
+            CODE/DKM/zts/zts_main.c
+ZTS_OBJS := $(addprefix $(BTMP)/zts_,$(notdir $(patsubst %.c,%.o,$(ZTS_SRCS))))
+$(ZTS_OBJS): $(BTMP)/zts_%.o: $(ROOT)/CODE/DKM/zts/%.c
+	@mkdir -p $(BTMP)
+	$(CC) $(DRV_FLAGS) -c $< -o $@
+$(ROOT)/SYSTEM/ESP/driver/misc/zts.drv: $(ZTS_OBJS)
+	@mkdir -p $(dir $@)
+	$(LD) -r -o $@ $(ZTS_OBJS)
 
 utsm:
 	$(MAKE) -C CODE/UTSM -f MAKEFILE CC="$(CC)" LD="$(LD)"

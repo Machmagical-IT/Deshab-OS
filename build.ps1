@@ -1320,6 +1320,9 @@ Build-DkmDriver (Join-Path $Root 'CODE\DKM\pci\pci.c')     (Join-Path $EspDir 'd
 Write-Host '[build] Building DKM platform apic driver...'
 Build-DkmDriver (Join-Path $Root 'CODE\DKM\apic\apic.c') (Join-Path $EspDir 'driver\platform\apic.drv')
 
+Write-Host '[build] Building DKM heap driver...'
+Build-DkmDriver (Join-Path $Root 'CODE\DKM\heap\heap.c') (Join-Path $EspDir 'driver\heap\heap.drv')
+
 Write-Host '[build] Building DKM storage drivers...'
 Build-DkmDriver (Join-Path $Root 'CODE\DKM\ahci\ahci.c') (Join-Path $EspDir 'driver\block\ahci.drv')
 Build-DkmDriver (Join-Path $Root 'CODE\DKM\nvme\nvme.c') (Join-Path $EspDir 'driver\block\nvme.drv')

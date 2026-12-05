@@ -48,6 +48,7 @@
   - ✅ P6b-desktop 任务化：`srv.desktop.spawn` 建任务 slot=1，每帧 `sleep_ms(1)`；session 返回后 bootstrap 转 idle；证据 `p6c_final.log`
   - 证据 `.build_tmp/p6b_qemu.log` + `.build_tmp/p6c_final.log`：`[session] IF=1 (true IRQ input armed)`、`[firstinit] kbd event via srv.input.kbd.poll`、`[login] password correct`、`[desktop] desktop ready`、`[desktop] kbd event via srv.input.kbd.poll`、`mouse first pkt via srv.input.mouse.poll`
 - [ ] D7 收尾（kapi 静态表退役、kern.block.* 消费者切换、STUB 基线复核）
+- [ ] P7 内存/运行时模块：heap.drv（srv.mm.alloc/free/realloc/calloc/usable）+ deshab/malloc.h + releasepool（原始 node-list 逻辑）；增长经现有 dma.alloc_pages（不新增页 API；模块 panic 可接受）
 
 ## ⏪ 四期：落款（DRR/PCQ）
 
