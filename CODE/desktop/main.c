@@ -161,9 +161,9 @@ static void load_fuck_config(void) {
         slog("[cfg] FUCK not found, defaults");
         return;
     }
-    /* [desktop] 的 fluent=/motion_selftest=；[prank] 交给 prank_config_line。
+    /* [desktop] 的 fluent=/motion_selftest=。
      * 旧匹配器只认 [dsk] 且要求行长 >= 9，[desktop] 从未命中。两条都认。 */
-    int in_dsk = 0, in_desktop = 0, in_prank = 0;
+    int in_dsk = 0, in_desktop = 0;
     u32 pos = 0;
     while (pos < size) {
         u32 eol = pos;
@@ -177,11 +177,6 @@ static void load_fuck_config(void) {
                 in_desktop = (len == 9 && line[1] == 'd' && line[2] == 'e' &&
                               line[3] == 's' && line[4] == 'k' && line[5] == 't' &&
                               line[6] == 'o' && line[7] == 'p' && line[8] == ']');
-                in_prank = (len >= 7 && line[1] == 'p' && line[2] == 'r' &&
-                            line[3] == 'a' && line[4] == 'n' && line[5] == 'k' &&
-                            line[6] == ']');
-            } else if (in_prank) {
-                prank_config_line(line, (int)len);
             } else if (in_dsk || in_desktop) {
                 const char *val = 0;
                 u32 vl = 0;
@@ -579,10 +574,6 @@ static int desktop_run(void) {
     /* M2: FUCK 配置（[desktop] fluent=）→ 壁纸初始化（Fluent 路径需要） */
     load_fuck_config();
     slog(g_fluent ? "[cfg] shell=aqua" : "[cfg] shell=kate");
-    if (g_prank_enabled) {
-        slog(g_prank_boot_demo > 0 ? "[cfg] prank enabled (boot demo on)"
-                                   : "[cfg] prank enabled");
-    }
     if (g_fluent) {
         int wrc = wallpaper_init(dt_read_to, (int)g_fb_w, (int)g_fb_h);
         if (wrc == 0) {
@@ -654,8 +645,6 @@ static int desktop_run(void) {
     g_booted = 1;
 
     slog("desktop ready");
-    /* 整蛊系统：开机进桌面后按 FUCK [prank] boot_demo_sec 串烧演示一遍 */
-    prank_boot_demo_start();
     desktop_launch_pending_native();
 
     /* 主事件循环 */
@@ -670,10 +659,6 @@ static int desktop_run(void) {
 
         /* Guest 进度横幅：100ms 采样，有变化才重绘 */
         if (guest_banner_tick()) need_redraw = 1;
-
-        /* 整蛊系统：推进调度；可视类整蛊播放期间强制全屏重绘 */
-        prank_tick();
-        if (prank_wants_redraw()) need_redraw = 1;
 
         /* P8.1: 自动启动测试（先 ping guest，不可用直接报告，不浪费 3s 等待） */
         /* 后台装载：guest 可能还没 READY，不能一次 ping 失败就放弃。 */
@@ -903,8 +888,7 @@ static int desktop_run(void) {
                     g_desktop_kbd_logged = 1;
                     slog("kbd event via srv.input.kbd.poll");
                 }
-                /* 整蛊"打字乱码"：按键可打印码被随机重映射（特殊键/释放码放行） */
-                if (handle_key(prank_filter_key(sc))) need_redraw = 1;
+                if (handle_key(sc)) need_redraw = 1;
             }
         }
 

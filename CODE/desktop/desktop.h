@@ -663,23 +663,6 @@ extern int g_lp_open;
 /* ---- compositor.c ---- */
 int  aqua_hover_key(void);                  /* 悬停目标变化 → 重绘 */
 
-/* ---- prank.c：整蛊系统（FUCK [prank] 段控制） ---- */
-extern int g_prank_enabled;    /* 总开关 */
-extern int g_prank_boot_demo;  /* 进桌面后演示秒数，0=关 */
-extern int g_prank_interval;   /* 使用中自动整蛊间隔（秒），0=关 */
-extern int g_prank_bsod;       /* 假蓝屏 */
-extern int g_prank_invert;     /* 反色闪屏 */
-extern int g_prank_hang;       /* 假"未响应"对话框 */
-extern int g_prank_garble;     /* 打字乱码 */
-extern int g_prank_fly;        /* 任务栏图标乱飞 */
-extern int g_prank_shutdown;   /* 假"系统即将关机"倒计时 */
-void prank_config_line(const char *line, int len);
-void prank_boot_demo_start(void);
-void prank_tick(void);
-int  prank_active(void);
-int  prank_wants_redraw(void);
-u8   prank_filter_key(u8 sc);
-void prank_draw(du_context *ctx);
 
 /* ---- main.c ---- */
 void dsk_entry(const dsk_boot_context *ctx);

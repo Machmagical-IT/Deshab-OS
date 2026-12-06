@@ -12,6 +12,7 @@
 
 #include "../dkm_shared.h"
 #include "../dkm_input.h"
+#include "../security/sec_core.h"
 
 /* 前向声明：input_open 在 driver_init 的全局定义之前使用。 */
 static const struct dkm_kernel_api *g_api;
@@ -576,8 +577,45 @@ static int hexeq(const u8 *hash32, const char *hex64) {
 static char g_username[64];
 static char g_password_hash[80];   /* 64 hex chars + NUL */
 static int  g_has_user;            /* 1 if username extracted */
-static int  g_has_hash;            /* 1 if passwordSha256 extracted */
-static int  g_is_encrypted;        /* 1 if conf buffer is XOR-encrypted */
+static int  g_has_hash;            /* 1 if legacy passwordSha256 extracted */
+static int  g_is_encrypted;        /* 1 if legacy conf buffer is XOR-encrypted */
+static int  g_is_v2;
+static int  g_allow_legacy;
+static u32  g_conf_size;
+
+typedef const char *(*cfg_get_fn)(const char *, const char *);
+typedef int (*audit_fn)(const sec_audit_event *);
+
+static const char *login_cfg(const char *section, const char *key) {
+    if (!g_api || !g_api->bus) return 0;
+    cfg_get_fn get = 0;
+    if (g_api->bus->probe("kern.config.get", (void **)&get, 0) != 0) return 0;
+    return get ? get(section, key) : 0;
+}
+
+static int login_cfg_bool(const char *section, const char *key, int def) {
+    const char *v = login_cfg(section, key);
+    return v ? (v[0] == '1') : def;
+}
+
+static void login_audit(u32 type, int result, u32 severity, const char *detail) {
+    sec_audit_event ev;
+    sec_bzero(&ev, sizeof(ev));
+    ev.magic = SEC_AUDIT_MAGIC; ev.event_type = type; ev.result = result;
+    ev.severity = severity;
+    if (detail) {
+        u32 n = 0;
+        while (detail[n] && n + 1 < SEC_AUDIT_DETAIL_MAX) {
+            ev.detail[n] = detail[n]; n++;
+        }
+        ev.detail[n] = 0;
+    }
+    if (g_api && g_api->bus) {
+        audit_fn audit = 0;
+        if (g_api->bus->probe("srv.security.audit", (void **)&audit, 0) == 0 && audit)
+            audit(&ev);
+    }
+}
 
 /* ---- UI layout ---- */
 #define CARD_W  560
@@ -613,7 +651,7 @@ static void draw_login_card(u32 *fb, i64 card_x, i64 card_y, const char *pass, i
         fb_text(fb, msg, card_x + 220, card_y + 322, msg_color, card);
     }
     /* Bottom hint */
-    fb_text(fb, "Enter=login  Esc=skip  Backspace=delete",
+    fb_text(fb, "Enter=login  Esc=cancel  Backspace=delete",
             card_x + 40, card_y + CARD_H - 28, DIM_FG, card);
     cursor_save_bg(fb, g_mouse_x, g_mouse_y);
     cursor_draw(fb, g_mouse_x, g_mouse_y);
@@ -630,35 +668,102 @@ static void redraw_password_only(u32 *fb, i64 card_x, i64 card_y, const char *pa
     cursor_draw(fb, g_mouse_x, g_mouse_y);
 }
 
-/* ---- verify password against stored hash or encrypted conf ----
- * Returns 1 if password is correct, 0 otherwise.
- * For encrypted conf: XOR-decrypt with SHA256(password); if magic matches, correct.
- * For unencrypted conf: SHA256(password) == stored passwordSha256 hex string.
+/* ---- credential verification ----
+ * V2 uses salted PBKDF2-HMAC-SHA256. V1 remains available only when the
+ * explicit security compatibility knob is enabled; its XOR/magic check is
+ * legacy compatibility, not authenticated encryption.
  */
+static u8 g_v1_plain[SEC_USERCONF_CAP];
+static u32 g_v1_plain_size;
+
 static int verify_password(const u8 *conf_buf, u32 conf_size, const char *password) {
+    size_t plen = 0;
+    while (password[plen] && plen < 256) plen++;
+    if (g_is_v2) {
+        int rc = sec_cred_verify_v2(conf_buf, conf_size,
+                                    g_has_user ? g_username : 0,
+                                    password, plen, 0);
+        if (rc != 0) login_audit(SEC_AUDIT_EVENT_AUTH_FAIL, rc, 1, "v2 verifier");
+        return rc == 0;
+    }
+    if (!g_allow_legacy) {
+        login_audit(SEC_AUDIT_EVENT_AUTH_FAIL, CRED_E02_VERSION, 2, "legacy disabled");
+        return 0;
+    }
+    int ok = 0;
     if (g_is_encrypted) {
-        /* Decrypt a copy and check magic */
         u8 hash[32];
         sha256(password, hash);
-        static u8 scratch[2048];
-        u32 sz = conf_size;
-        if (sz > sizeof(scratch)) sz = sizeof(scratch);
-        for (u32 i = 0; i < sz; i++) scratch[i] = conf_buf[i] ^ hash[i & 31];
-        if (starts_with(scratch, sz, "DESHAB_USERCONF_V1")) {
-            /* Also extract username from decrypted buffer for display */
+        u32 sz = conf_size > sizeof(g_v1_plain) ? sizeof(g_v1_plain) : conf_size;
+        for (u32 i = 0; i < sz; i++) g_v1_plain[i] = conf_buf[i] ^ hash[i & 31];
+        if (starts_with(g_v1_plain, sz, "DESHAB_USERCONF_V1")) {
+            g_v1_plain_size = sz;
             if (!g_has_user) {
-                conf_get_value(scratch, sz, "username", g_username, sizeof(g_username));
+                conf_get_value(g_v1_plain, sz, "username", g_username, sizeof(g_username));
                 if (g_username[0]) g_has_user = 1;
             }
-            return 1;
+            ok = 1;
         }
-        return 0;
+        sec_bzero(hash, sizeof(hash));
     } else if (g_has_hash) {
         u8 hash[32];
         sha256(password, hash);
-        return hexeq(hash, g_password_hash);
+        ok = hexeq(hash, g_password_hash);
+        if (ok && conf_size <= sizeof(g_v1_plain)) {
+            for (u32 i = 0; i < conf_size; i++) g_v1_plain[i] = conf_buf[i];
+            g_v1_plain_size = conf_size;
+        }
+        sec_bzero(hash, sizeof(hash));
     }
-    return 0;
+    if (!ok) login_audit(SEC_AUDIT_EVENT_AUTH_FAIL, CRED_E06_VERIFIER, 1, "v1 verifier");
+    return ok;
+}
+
+static void login_maybe_migrate_v1(const char *password, u32 password_len) {
+    if (!g_v1_plain_size || g_conf_size > SEC_USERCONF_CAP) return;
+    u8 salt[SEC_SALT_SIZE];
+    u32 entropy = sec_random_salt(salt);
+    char migrated[SEC_USERCONF_CAP];
+    int n = sec_cred_migrate_v1(g_v1_plain, g_v1_plain_size,
+                                password, password_len, salt, entropy,
+                                migrated, sizeof(migrated));
+    sec_bzero(salt, sizeof(salt));
+    if (n < 0 || n > (int)sizeof(migrated)) {
+        g_log->warn("[login] CRED-E08 migration encode failed; V1 file unchanged");
+        login_audit(SEC_AUDIT_EVENT_CRED_MIGRATE, n, 1, "encode failed");
+        sec_bzero(migrated, sizeof(migrated));
+        return;
+    }
+    void *fn = 0;
+    if (!g_api->bus || g_api->bus->probe("srv.fs.fat32.write_root_file", &fn, 0) != 0 || !fn) {
+        g_log->warn("[login] CRED-E08 migration write service missing; V1 unchanged");
+        sec_bzero(migrated, sizeof(migrated));
+        return;
+    }
+    int (*write_root)(const char *, const u8 *, u32) =
+        (int (*)(const char *, const u8 *, u32))fn;
+    static const char user11[12] = "USER    CON";
+    if (write_root(user11, (const u8 *)migrated, (u32)n) != 0) {
+        g_log->warn("[login] CRED-E08 migration write failed; V1 unchanged");
+        login_audit(SEC_AUDIT_EVENT_CRED_MIGRATE, CRED_E08_MIGRATE, 2, "write failed");
+        sec_bzero(migrated, sizeof(migrated));
+        return;
+    }
+    u8 *readback = 0; u32 readback_len = 0;
+    fn = 0;
+    int (*read_path)(const char *, u8 **, u32 *) = 0;
+    if (g_api->bus->probe("srv.fs.fat32.read_path", (void **)&read_path, 0) == 0 && read_path)
+        read_path(user11, &readback, &readback_len);
+    if (!readback || readback_len != (u32)n ||
+        !sec_consttime_eq(readback, migrated, (u32)n)) {
+        g_log->panic("CRED-E08 V2 MIGRATION READBACK FAILED; MANUAL RESTORE REQUIRED");
+        login_audit(SEC_AUDIT_EVENT_CRED_MIGRATE, CRED_E08_MIGRATE, 2, "readback failed");
+        sec_bzero(migrated, sizeof(migrated));
+        return;
+    }
+    g_log->info("[login] USER.CONF migrated from V1 to V2");
+    login_audit(SEC_AUDIT_EVENT_CRED_MIGRATE, 0, 0, "v1 to v2");
+    sec_bzero(migrated, sizeof(migrated));
 }
 
 /* ---- P6b：输入经服务总线（ps2mouse.drv 已初始化 PS/2）。
@@ -756,34 +861,44 @@ static int login_run(void) {
     logl("[login] conf data received");
 
     /* Initialize state */
+    g_login_ok = 0;
     g_username[0] = 0;
     g_password_hash[0] = 0;
+    g_v1_plain_size = 0;
     g_has_user = 0;
     g_has_hash = 0;
     g_is_encrypted = 0;
+    g_is_v2 = 0;
+    g_conf_size = conf_size;
+    g_allow_legacy = login_cfg_bool("security", "allow_legacy_userconf", 0);
 
-    /* Check if conf is unencrypted (starts with magic) or encrypted */
-    if (starts_with(conf_buf, conf_size, "DESHAB_USERCONF_V1")) {
-        logl("[login] conf is plaintext, parsing");
-        g_is_encrypted = 0;
-        if (conf_get_value(conf_buf, conf_size, "username", g_username, sizeof(g_username)) == 0) {
+    if (starts_with(conf_buf, conf_size, "DESHAB_USERCONF_V2\n") ||
+        starts_with(conf_buf, conf_size, "DESHAB_USERCONF_V2\r\n")) {
+        g_is_v2 = 1;
+        if (conf_get_value(conf_buf, conf_size, "username", g_username, sizeof(g_username)) == 0 &&
+            g_username[0]) {
             g_has_user = 1;
-            logl("[login] username found");
+            logl("[login] V2 salted credential");
         } else {
-            login_fatal("LOGIN-E04-NO-USERNAME");
+            login_fatal("CRED-E06-NO-USERNAME");
             return 0;
         }
-        if (conf_get_value(conf_buf, conf_size, "passwordSha256", g_password_hash, sizeof(g_password_hash)) == 0) {
+    } else if (!g_allow_legacy) {
+        /* 返回未认证，由 session 走 LOGIN-E03；fallback panic 也不能继续登录。 */
+        g_log->error("[login] CRED-E02 legacy USER.CONF disabled; run FirstInit or enable controlled migration");
+        login_audit(SEC_AUDIT_EVENT_AUTH_FAIL, CRED_E02_VERSION, 2, "legacy disabled");
+        g_login_ok = 0;
+        return 0;
+    } else if (starts_with(conf_buf, conf_size, "DESHAB_USERCONF_V1")) {
+        logl("[login] legacy plaintext V1 allowed for one-time migration");
+        if (conf_get_value(conf_buf, conf_size, "username", g_username, sizeof(g_username)) == 0)
+            g_has_user = 1;
+        if (conf_get_value(conf_buf, conf_size, "passwordSha256", g_password_hash, sizeof(g_password_hash)) == 0)
             g_has_hash = 1;
-            logl("[login] password hash found");
-        } else {
-            login_fatal("LOGIN-E05-NO-PASSWORD-HASH");
-            return 0;
-        }
+        g_is_encrypted = 0;
     } else {
-        logl("[login] conf appears encrypted, will verify by password decryption");
+        logl("[login] legacy encrypted V1 allowed for one-time migration");
         g_is_encrypted = 1;
-        /* Username will be extracted after successful decryption */
     }
 
     u32 fg = TEXT_FG;
@@ -841,7 +956,9 @@ static int login_run(void) {
 
         /* Escape (sc 0x01) — skip login */
         if (sc == 0x01) {
-            logl("[login] Esc pressed, skipping login");
+            logl("[login] Esc pressed, login cancelled (not authenticated)");
+            login_audit(SEC_AUDIT_EVENT_AUTH_FAIL, SEC_E05_STATE, 1, "cancelled");
+            sec_bzero(pass, sizeof(pass));
             g_login_ok = 0;
             return 0;
         }
@@ -862,6 +979,13 @@ static int login_run(void) {
             int ok = verify_password(conf_buf, conf_size, pass);
             if (ok) {
                 logl("[login] password correct");
+                login_audit(SEC_AUDIT_EVENT_AUTH_OK, 0, 0,
+                            g_is_v2 ? "v2 verifier" : "v1 migration");
+                if (!g_is_v2) login_maybe_migrate_v1(pass, (u32)plen);
+                sec_bzero(g_v1_plain, sizeof(g_v1_plain));
+                g_v1_plain_size = 0;
+                sec_bzero(g_password_hash, sizeof(g_password_hash));
+                g_has_hash = 0;
                 g_login_ok = 1;
                 /* "Login successful" + 卡片下方旋转加载圆圈：
                  * 调用方在 login 返回后加载 desktop，圆圈给出加载反馈 */
@@ -876,6 +1000,7 @@ static int login_run(void) {
                     delay_frame();
                 }
                 restore_wallpatch(fb, scx, scy, 30);      /* 停转后清干净 */
+                sec_bzero(pass, sizeof(pass));
                 return 1;
             } else {
                 logl("[login] password wrong");

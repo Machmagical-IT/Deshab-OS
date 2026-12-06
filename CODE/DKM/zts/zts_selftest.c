@@ -114,6 +114,9 @@ void zts_selftest(void) {
     int ls = zts_store_load_state();
     st("state A/B write+reload", ws == 0 && ls == 0);
 
+    /* 8. 签名基础设施（SHA-256 KAT + RSA-2048 验签向量） */
+    st("sign sha256+rsa KAT", zts_sign_selftest());
+
     zts_log_dec("[zts-test] failures=", (u64)g_fail);
     zts_log("[zts-test] done");
 }

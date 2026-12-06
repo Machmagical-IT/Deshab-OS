@@ -14,6 +14,8 @@
 #define DKM_ZTS_H
 
 #include "../dkm_shared.h"
+#include "../security/sec_core.h"
+#include "../security/security_bus.h"
 
 /* ============================================================
  * 错误码（登记 docs/STATUS.md）
@@ -370,6 +372,24 @@ int zts_tx_add_op(u64 id, int type, void *target, const u8 *old_value,
                   const u8 *new_value, u32 size, const char *file, const char *arg);
 int zts_tx_commit(u64 id);
 int zts_tx_rollback(u64 id);
+
+/* zts_sign.c —— 签名清单（RSA-2048/SHA-256） */
+void zts_sha256(const u8 *data, u32 len, u8 out[32]);
+void zts_sign_init(int require_signature);
+int zts_sign_state(void);            /* 0=未签名模式 1=已验签 -1=信任根损坏 */
+int zts_sign_check_module(const char *file, const u8 *data, u32 size);
+u32 zts_sign_epoch(void);
+u32 zts_sign_entry_count(void);
+int zts_sign_required(void);
+int zts_sign_epoch_persisted(void);
+int zts_sign_selftest(void);
+
+/* security_bus.c — audit ring + read-only status services */
+void zts_security_init(void);
+void zts_security_record(u32 type, int result, u32 severity, const char *detail);
+int zts_audit_push_service(const sec_audit_event *event);
+int zts_audit_recent_service(sec_audit_event *out, u32 max_events, u32 *count_out);
+int zts_security_status_service(security_status *out);
 
 /* zts_store.c */
 typedef struct {

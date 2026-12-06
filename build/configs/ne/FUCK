@@ -130,6 +130,10 @@ require_nvme_rw=0
 # VNET-E30
 require_virtio_net=0
 
+[security]
+allow_insecure_bypass=0
+allow_legacy_userconf=0
+
 [dsk]
 show_logo=1
 skip_login=0
@@ -138,28 +142,6 @@ skip_firstinit=0
 mouse_init=1
 netman=1
 session=native
-
-# === "极差用户体验" 整蛊系统 ===
-# enable=1 打开总开关；下列各项 =0 可单独关闭。
-# 触发：开机进桌面后 boot_demo_sec 秒串烧演示 + 使用中每 interval_sec 秒随机一个。
-[prank]
-enable=1
-# 进桌面后串烧演示秒数，0=关
-boot_demo_sec=5
-# 使用中自动整蛊间隔（秒），0=关
-interval_sec=120
-# 假蓝屏（Win 风格）
-fake_bsod=1
-# 全屏反色闪烁
-invert_flash=1
-# 假"程序未响应"对话框
-fake_hang=1
-# 打字乱码（按键被随机重映射）
-garble_typing=1
-# 任务栏图标乱飞
-taskbar_fly=1
-# 假"系统即将关机"倒计时
-fake_shutdown=1
 
 [debug]
 enabled=0
@@ -186,6 +168,7 @@ pe_dll_search=1
 # ZTS 热更新子系统（srv.zts.*；模块仓库 SYSTEM/zts → ESP /zts）
 enable=1
 autoload=1
+# 1 = 强制 ZTS 签名清单（CODE/zts/zts_sign.py 签发 + TRUST.RSA）；密钥就绪后发布镜像置 1
 require_signature=0
 selftest=0
 

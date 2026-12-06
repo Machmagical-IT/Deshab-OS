@@ -1,6 +1,6 @@
 ﻿# Deshab Kernel Configuration — dev 变体（build/configs/dev/FUCK）
 # build.ps1 -Variant dev 打包前注入 SYSTEM/system/deshab64/FUCK
-# 开发者模式：selftest 开、dev_mode 自动跑 shell.elf 测试、日志持久化、跳过向导直达桌面
+# 开发者模式：selftest 开、dev_mode 自动跑 shell.elf 测试、日志持久化、显式授权后跳过登录/向导
 
 [boot]
 vmm=1
@@ -15,7 +15,7 @@ xj380_guest=0
 selftest=1
 # F1 验证钩子: 1=启动自检后触发莲花崩溃屏（演示/回归用，日常保持 0）
 panic_test=0
-dev_mode=0
+dev_mode=1
 la57_guard=0
 mcfg_check=0
 max_phys_addr_bits=0
@@ -115,10 +115,16 @@ require_dkm_api_export=0
 require_nvme_rw=0
 require_virtio_net=0
 
+[security]
+# 仅 dev：保留 F5 自动化直达路径，审计与 save baseline 会标记 INSECURE_BYPASS_ACTIVE。
+allow_insecure_bypass=1
+allow_legacy_userconf=1
+
 [dsk]
 show_logo=1
-skip_login=0
-# F5: dev 直达桌面（跳过向导与登录）；skip_firstinit=0 恢复完整流程
+# dev 保留 F5 自动化直达桌面：两个 skip 均需与上面的显式授权同时存在。
+# skip_firstinit 只跳过向导，不再隐式跳过登录；skip_login 独立表达免登录。
+skip_login=1
 skip_firstinit=1
 mouse_init=1
 netman=1
@@ -129,28 +135,6 @@ session=native
 [desktop]
 serial_test=1
 motion_selftest=1
-
-# === "极差用户体验" 整蛊系统 ===
-# enable=1 打开总开关；下列各项 =0 可单独关闭。
-# 触发：开机进桌面后 boot_demo_sec 秒串烧演示 + 使用中每 interval_sec 秒随机一个。
-[prank]
-enable=1
-# 进桌面后串烧演示秒数（用于验证效果），0=关
-boot_demo_sec=5
-# 使用中自动整蛊间隔（秒），0=关
-interval_sec=60
-# 假蓝屏（Win 风格）
-fake_bsod=1
-# 全屏反色闪烁
-invert_flash=1
-# 假"程序未响应"对话框
-fake_hang=1
-# 打字乱码（按键被随机重映射）
-garble_typing=1
-# 任务栏图标乱飞
-taskbar_fly=1
-# 假"系统即将关机"倒计时
-fake_shutdown=1
 
 [debug]
 enabled=1
@@ -178,6 +162,7 @@ pe_dll_search=1
 # ZTS 热更新子系统（srv.zts.*；模块仓库 SYSTEM/zts → ESP /zts）
 enable=1
 autoload=1
+# 1 = 强制 ZTS 签名清单（CODE/zts/zts_sign.py 签发 + TRUST.RSA）；密钥就绪后发布镜像置 1
 require_signature=0
 selftest=1
 

@@ -715,6 +715,19 @@ int fat32_write_root_file(const char *name11, const u8 *data, u32 size) {
     return fat32_write_file_in_dir(g_vol.root_cluster, name11, data, size);
 }
 
+/* 根目录文件探测：0=存在（size 有效），-4=明确未找到，其他负值=I/O/设备错误。
+ * 供恢复快照区分“空槽”和“状态未知”，不把读盘故障误当可覆盖槽。 */
+int fat32_stat_root_file(const char *name11, u32 *size_out) {
+    if (size_out) *size_out = 0;
+    if (!name11) return -2;
+    if (!g_api || !g_api->block || !g_api->block->device_count) return -1;
+    if (fat32_load_vol() != 0) return -3;
+    u32 clus = 0, size = 0;
+    int rc = fat32_find_in_dir(g_vol.root_cluster, name11, 0, &clus, &size, 0);
+    if (rc == 0 && size_out) *size_out = size;
+    return rc;
+}
+
 /* 按 8.3 路径（每段 11 字符，'/' 分隔）定位子目录，返回起始簇，失败返回 0。
  * 总线服务 srv.fs.fat32.find_dir_path。 */
 u32 fat32_find_dir_path(const char *path) {
@@ -1001,6 +1014,7 @@ int driver_init(const struct dkm_kernel_api *api,
     if (g_ready && g_api->bus) {
         g_api->bus->register_service("srv.fs.fat32.read_path", 1, (void *)fat32_read_path);
         g_api->bus->register_service("srv.fs.fat32.write_root_file", 1, (void *)fat32_write_root_file);
+        g_api->bus->register_service("srv.fs.fat32.stat_root", 1, (void *)fat32_stat_root_file);
         g_api->bus->register_service("srv.fs.fat32.find_dir_path", 1, (void *)fat32_find_dir_path);
         g_api->bus->register_service("srv.fs.fat32.write_file_in_dir", 1, (void *)fat32_write_file_in_dir);
         g_api->bus->register_service("srv.fs.fat32.bootlog", 1, (void *)utsm_bootlog_write);

@@ -175,6 +175,8 @@ int zts_module_load_buffer(const u8 *data, u32 size, const char *file,
         zts_log(ZTS_E01_HEADER);
         return -1;
     }
+    /* 签名清单校验：信任根存在时，未登记或摘要不符的模块一律拒绝 */
+    if (zts_sign_check_module(file, data, size) != 0) return -1;
     zts_header hdr;
     zts_memcpy(&hdr, data, sizeof(hdr));
     if (header_validate(&hdr) != 0) {

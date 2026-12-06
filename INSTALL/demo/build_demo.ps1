@@ -28,7 +28,7 @@ if (-not (Test-Path $windres)) { throw "DEMO-E02 未找到 windres: $windres" }
 $mods = @(
     "main", "input", "wm", "compositor", "apps_builtin", "appreg", "launcher", "lxc",
     "shell", "pages", "f32io", "ascii_font", "zhfont", "wallpaper", "taskbar",
-    "textures", "prank", "files", "launchpad", "aqua_draw", "dock", "menubar",
+    "textures", "files", "launchpad", "aqua_draw", "dock", "menubar",
     "glass", "guest_banner", "motion", "blit"
 )
 

@@ -22,8 +22,8 @@ cp "$SRC/system/deshab64/desktop/textures/back.rgba" \
    "$STAGE/system/deshab64/desktop/textures/"
 cp "$SRC/system/deshab64/FUCK" "$STAGE/system/deshab64/FUCK"
 
-# 演示覆盖：关闭整蛊自动触发与动效自检（桌面外壳本身与原版一致）
-printf '\n[desktop]\nmotion_selftest=0\n\n[prank]\nenable=0\n' >> "$STAGE/system/deshab64/FUCK"
+# 演示覆盖：关闭动效自检（桌面外壳本身与原版一致）
+printf '\n[desktop]\nmotion_selftest=0\n' >> "$STAGE/system/deshab64/FUCK"
 
 rm -f "$IMG"
 dd if=/dev/zero of="$IMG" bs=1M count=$SIZE_MB status=none

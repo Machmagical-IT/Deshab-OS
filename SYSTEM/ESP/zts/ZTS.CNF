@@ -8,3 +8,4 @@
 # 运行时热更新会写入 STATEA.CNF / STATEB.CNF 与 MxxxxxxA/B.ZTS 副本；
 # 二者均由 zts.drv 自动维护，不要手工删除。
 0x00000001.zts||1|1
+0x00000003.zts||1|0

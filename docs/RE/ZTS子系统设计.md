@@ -81,10 +81,38 @@ verify header/checksum/deps → checkpoint_create
 ## 6. 校验与签名
 
 - checksum：FNV-1a 32（头字段），必选；
-- signature：当前仅接受全零（未签名）；非零签名按 `ZTS-E11` 拒绝
-  （ZT5 的 RSA/ECDSA 分支从未实现，不做静默放行）。
+- signature：模块头内 256 字节签名字段保留未用（避免每模块一次 RSA 模幂）；
+  实际信任链改为**清单签名**（见 §6.1），仍未实现 ECDSA 分支，不做静默放行。
 - 失败策略：模块是外部输入，校验/加载/init 失败 → 回滚 + `ZTS-E##` 日志，
   不 panic 内核；内部不变量破坏走 `ZTS-E90` panic。
+
+### 6.1 签名清单（2026-12 实现）
+
+ZTS 目录下三个信任文件（`zts_sign.c` 校验）：
+
+```text
+TRUST.RSA     2048-bit 模数（256 字节大端；e 固定 65537）
+MANIFEST      第一行 "EPOCH <n>"，之后每行 "<sha256hex>  <文件名>"
+MANIFEST.SIG  对 MANIFEST 原始字节的 RSA-2048/SHA-256 (PKCS#1 v1.5)——256 字节
+EPOCH         本机已接受的最高 EPOCH（"EPOCH <n>" + "CRC32 <hex>"）
+```
+
+规则（fail-closed）：
+
+1. 无 `TRUST.RSA` → 未签名模式（开发镜像），加载不受限，日志明确标注；
+2. 有 `TRUST.RSA` 但 `MANIFEST` / `MANIFEST.SIG` 缺失、长度不符或验签失败
+   → 信任根置为损坏，此后**任何**模块加载都按 `ZTS-E11` 拒绝；
+3. 模块整文件（760B 头 + 16B 对齐 + ELF 正文）的 SHA-256 必须与清单条目一致；
+   未登记模块同样 `ZTS-E11`；
+4. `MANIFEST` 的 EPOCH 低于 `EPOCH` 文件记录值 → 拒绝（防降级回滚攻击），
+   `EPOCH` 带 CRC32，损坏时忽略并重新写入。
+
+工具：`CODE/zts/zts_sign.py`（`genkey` / `sign` / `verify`，依赖 openssl）。
+`sign` 会把 `TRUST.RSA`、`MANIFEST`、`MANIFEST.SIG` 写进目标目录，并做一次
+openssl 验签自检；私钥必须离线保存，禁止入库。
+
+自检：`zts_selftest` 第 8 项跑 SHA-256 KAT + RSA-2048 验签向量
+（`zts_sign_kat.h`，测试密钥，由 `CODE/zts/gen_sign_kat.sh` 生成）。
 
 ## 7. 错误码
 

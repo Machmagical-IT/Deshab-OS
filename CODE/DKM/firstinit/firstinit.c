@@ -22,6 +22,7 @@
  */
 
 #include "../dkm_shared.h"
+#include "../security/sec_core.h"
 
 /* TSC 校准/延时/串口等待统一走 dkm_shared.h 的 dkm_tsc_calibrate() /
  * dkm_delay_ms() / dkm_serial_wait_tx()，driver_init 开头完成校准。 */
@@ -1358,62 +1359,59 @@ static void read_network_page(u32 *fb, i64 card_x, i64 card_y, setup_net *net, i
     }
 }
 
-/* compact SHA-256 */
-#define ROR(x,n) (((x)>>(n))|((x)<<(32-(n))))
-static const u32 K256[64] = {0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
-static void sha256(const char *msg, u8 out[32]) {
-    u32 h[8]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
-    u8 block[64]; u64 len=0; while(msg[len]) len++;
-    for(int i=0;i<64;i++) block[i]=0;
-    for(u64 i=0;i<len && i<55;i++) block[i]=(u8)msg[i];
-    block[len]=0x80; u64 bit=len*8;
-    for(int i=0;i<8;i++) block[63-i]=(u8)(bit>>(i*8));
-    u32 w[64];
-    for(int i=0;i<16;i++) w[i]=((u32)block[i*4]<<24)|((u32)block[i*4+1]<<16)|((u32)block[i*4+2]<<8)|block[i*4+3];
-    for(int i=16;i<64;i++){u32 s0=ROR(w[i-15],7)^ROR(w[i-15],18)^(w[i-15]>>3);u32 s1=ROR(w[i-2],17)^ROR(w[i-2],19)^(w[i-2]>>10);w[i]=w[i-16]+s0+w[i-7]+s1;}
-    u32 a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
-    for(int i=0;i<64;i++){u32 S1=ROR(e,6)^ROR(e,11)^ROR(e,25);u32 ch=(e&f)^((~e)&g);u32 t1=hh+S1+ch+K256[i]+w[i];u32 S0=ROR(a,2)^ROR(a,13)^ROR(a,22);u32 maj=(a&b)^(a&c)^(b&c);u32 t2=S0+maj;hh=g;g=f;f=e;e=d+t1;d=c;c=b;b=a;a=t1+t2;}
-    h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=hh;
-    for(int i=0;i<8;i++){out[i*4]=(u8)(h[i]>>24);out[i*4+1]=(u8)(h[i]>>16);out[i*4+2]=(u8)(h[i]>>8);out[i*4+3]=(u8)h[i];}
-}
-
-static u8 g_conf_data[1024];
+static u8 g_conf_data[SEC_USERCONF_CAP];
 static u32 g_conf_size;
 
+static int conf_append(char *conf, int *p, const char *s) {
+    while (*s) {
+        if (*p + 1 >= (int)sizeof(g_conf_data)) return SEC_E02_BOUNDS;
+        conf[(*p)++] = *s++;
+    }
+    conf[*p] = 0;
+    return SEC_OK;
+}
+
 static void build_user_conf(const char *pc, const char *user, const char *pass, const setup_prefs *prefs, const setup_net *net) {
-    u8 hash[32]; sha256(pass, hash);
-    char *conf = (char *)g_conf_data; int p=0;
-    const char *pre="DESHAB_USERCONF_V1\ncomputer=";
-    for(int i=0;pre[i];i++) conf[p++]=pre[i];
-    for(int i=0;pc[i]&&p<740;i++) conf[p++]=pc[i];
-    const char *mid="\nusername="; for(int i=0;mid[i];i++) conf[p++]=mid[i];
-    for(int i=0;user[i]&&p<740;i++) conf[p++]=user[i];
-    const char *hs="\npasswordSha256="; for(int i=0;hs[i];i++) conf[p++]=hs[i];
-    static const char hx[]="0123456789abcdef";
-    for(int i=0;i<32;i++){conf[p++]=hx[hash[i]>>4];conf[p++]=hx[hash[i]&15];}
-    const char *pref="\nlocale="; for(int i=0;pref[i];i++) conf[p++]=pref[i];
-    const char *v0 = prefs->language ? "en-US" : "zh-CN"; for(int i=0;v0[i];i++) conf[p++]=v0[i];
-    const char *r0="\nregion="; for(int i=0;r0[i];i++) conf[p++]=r0[i];
-    const char *v1 = prefs->region ? "GLOBAL" : "CN"; for(int i=0;v1[i];i++) conf[p++]=v1[i];
-    const char *t0="\ntimezone="; for(int i=0;t0[i];i++) conf[p++]=t0[i];
-    const char *v2 = prefs->timezone ? "UTC" : "Asia/Shanghai"; for(int i=0;v2[i];i++) conf[p++]=v2[i];
-    const char *k0="\nkeyboard="; for(int i=0;k0[i];i++) conf[p++]=k0[i];
-    const char *v3 = prefs->keyboard ? "cn-qwerty" : "us-qwerty"; for(int i=0;v3[i];i++) conf[p++]=v3[i];
-    const char *th0="\ntheme="; for(int i=0;th0[i];i++) conf[p++]=th0[i];
-    const char *v4 = prefs->theme ? "dark" : "light"; for(int i=0;v4[i];i++) conf[p++]=v4[i];
-    const char *nm="\nnetwork.mode="; for(int i=0;nm[i];i++) conf[p++]=nm[i];
-    const char *nv0 = net->connected ? "wifi" : "disabled"; for(int i=0;nv0[i];i++) conf[p++]=nv0[i];
-    const char *ns="\nnetwork.ssid="; for(int i=0;ns[i];i++) conf[p++]=ns[i];
-    for(int i=0;net->ssid[i]&&p<740;i++) conf[p++]=net->ssid[i];
-    const char *np="\nnetwork.password="; for(int i=0;np[i];i++) conf[p++]=np[i];
-    for(int i=0;net->password[i]&&p<740;i++) conf[p++]=net->password[i];
-    const char *ni="\nnetwork.ip=dhcp"; for(int i=0;ni[i];i++) conf[p++]=ni[i];
-    const char *dns="\nnetwork.dns=auto"; for(int i=0;dns[i];i++) conf[p++]=dns[i];
-    conf[p++]='\n';
-    /* XOR encrypt buffer with hash-derived stream; DSK writes to FAT32 after return. */
-    for(int i=0;i<p;i++) conf[i]^=hash[i&31];
+    char *conf = (char *)g_conf_data;
+    u8 salt[SEC_SALT_SIZE];
+    u32 entropy = sec_random_salt(salt);
+    size_t pass_len = 0;
+    while (pass[pass_len] && pass_len < 256) pass_len++;
+    int p = sec_cred_build_header(conf, sizeof(g_conf_data), user, pass, pass_len,
+                                  SEC_PBKDF2_ITER_DEFAULT, salt, entropy);
+    sec_bzero(salt, sizeof(salt));
+    if (p < 0) {
+        g_conf_size = 0;
+        g_log->panic("CRED-E03 V2 CREDENTIAL HEADER FAILED");
+        return;
+    }
+    if (conf_append(conf, &p, "computer=") ||
+        conf_append(conf, &p, pc) || conf_append(conf, &p, "\nlocale=") ||
+        conf_append(conf, &p, prefs->language ? "en-US" : "zh-CN") ||
+        conf_append(conf, &p, "\nregion=") ||
+        conf_append(conf, &p, prefs->region ? "GLOBAL" : "CN") ||
+        conf_append(conf, &p, "\ntimezone=") ||
+        conf_append(conf, &p, prefs->timezone ? "UTC" : "Asia/Shanghai") ||
+        conf_append(conf, &p, "\nkeyboard=") ||
+        conf_append(conf, &p, prefs->keyboard ? "cn-qwerty" : "us-qwerty") ||
+        conf_append(conf, &p, "\ntheme=") ||
+        conf_append(conf, &p, prefs->theme ? "dark" : "light") ||
+        conf_append(conf, &p, "\nnetwork.mode=") ||
+        conf_append(conf, &p, net->connected ? "wifi" : "disabled") ||
+        conf_append(conf, &p, "\nnetwork.ssid=") ||
+        conf_append(conf, &p, net->ssid) ||
+        conf_append(conf, &p, "\nnetwork.password=") ||
+        conf_append(conf, &p, net->password) ||
+        conf_append(conf, &p, "\nnetwork.ip=dhcp\nnetwork.dns=auto\n") != SEC_OK) {
+        g_conf_size = 0;
+        g_log->panic("CRED-E07 USER.CONF PREFERENCES EXCEED 1024 BYTES");
+        return;
+    }
     g_conf_size = (u32)p;
-    logl("[FirstInit] user.conf built and encrypted");
+    logl(entropy & SEC_ENTROPY_RDRAND ?
+         "[FirstInit] V2 credential built (RDRAND salt; network password remains plaintext)" :
+         "[FirstInit] CRED-E04 weak TSC-only salt; V2 built and baseline degraded");
+    sec_bzero((void *)pass, pass_len);
 }
 
 /* ---- P4c 写盘收编 ----
@@ -1622,10 +1620,8 @@ static int firstinit_run(void) {
             while (field < 3) {
                 field = read_field(fb, card_x, card_y, field, pc, user, pass, &mx, &my, bg, fg);
             }
-            /* [debug-point b6-io] */
-            logl("[RF] fields done, content:");
-            logl(pc); logl(user); logl(pass);
-            /* [/debug-point] */
+            /* 安全规约：不得把账户名/口令内容写入串口。 */
+            logl("[RF] fields complete");
             /* Validate: all fields must be non-empty */
             if (pc[0] != 0 && user[0] != 0 && pass[0] != 0) break;
             /* Show warning message on card (overwrite hint area) */
@@ -1727,6 +1723,8 @@ static int firstinit_run(void) {
         logl("[FirstInit] network setup page returned");
     }
     build_user_conf(pc, user, pass, &prefs, &net);
+    sec_bzero(pass, sizeof(pass));
+    sec_bzero(net.password, sizeof(net.password));
 
     /* P4c 写盘收编：自己经服务总线写 FAT32 根 USER.CONF + 回读逐字节校验 +
      * flip firstInit.txt（取代母本 reserved[0/1] → DSK dsk_persist_userconf）。 */

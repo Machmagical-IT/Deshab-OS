@@ -47,6 +47,7 @@ typedef struct {
 } zts_mod_response_prefix;
 
 static const char *g_fuck_text;
+static int g_fuck_loaded;
 
 static const zts_file_prefix *find_cmdline_module(const char *cmdline) {
     const struct dkm_kernel_api *api = zts_kapi();
@@ -64,6 +65,9 @@ static const zts_file_prefix *find_cmdline_module(const char *cmdline) {
  * FUCK 配置
  * ============================================================ */
 static void cfg_load(void) {
+    if (g_fuck_loaded) return;
+    g_fuck_loaded = 1;
+    g_fuck_text = 0;
     const zts_file_prefix *f = find_cmdline_module("fuck:config");
     if (f && f->address && f->size) {
         g_fuck_text = (const char *)f->address;
@@ -271,11 +275,12 @@ int zts_svc_unload(const char *name) {
 int zts_svc_execute(const char *args) {
     if (!args) return -1;
     char name[ZTS_MAX_MOD_NAME];
-    zts_str_copy(name, args, sizeof(name));
-    for (u32 i = 0; name[i]; i++) {
-        if (name[i] == '|') { name[i] = 0; break; }
-    }
-    return zts_module_execute(name, 0, 0);
+    const char *input = 0;
+    u32 i = 0;
+    while (args[i] && args[i] != '|' && i + 1 < sizeof(name)) { name[i] = args[i]; i++; }
+    name[i] = 0;
+    if (args[i] == '|') input = args + i + 1;
+    return zts_module_execute(name, (void *)input, 0);
 }
 
 int zts_svc_hotupdate(const char *args) {
@@ -390,6 +395,9 @@ static int register_services(void) {
         { "srv.zts.state",           (void *)zts_svc_state },
         { "srv.zts.stats",           (void *)zts_svc_stats },
         { "srv.zts.guest.status",    (void *)zts_svc_guest_status },
+        { "srv.security.audit",      (void *)zts_audit_push_service },
+        { "srv.security.audit_recent", (void *)zts_audit_recent_service },
+        { "srv.security.status",     (void *)zts_security_status_service },
     };
     for (u32 i = 0; i < sizeof(svc) / sizeof(svc[0]); i++) {
         if (api->bus->register_service(svc[i].name, 1, svc[i].fn) != 0) {
@@ -412,9 +420,11 @@ int driver_init(const struct dkm_kernel_api *api, struct dkm_driver_handle *hand
     zts_modules_init();
     zts_hu_init();
     zts_store_init();
+    cfg_load();
+    zts_security_init();
+    zts_sign_init(cfg_bool("require_signature", 0));
 
     zts_log("[zts] subsystem init");
-    cfg_load();
 
     if (!cfg_bool("enable", ZTS_CONFIG_ENABLE_DEFAULT)) {
         zts_log("[zts] disabled by FUCK [zts] enable=0");

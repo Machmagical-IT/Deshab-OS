@@ -3,6 +3,7 @@
 #include <utsm/log.h>
 #include <utsm/smp.h>
 #include <utsm/vmx.h>
+#include <ipc_proto.h>
 
 static struct vm_machine g_machines[VM_MACHINE_MAX];
 static u32 g_machine_count;
@@ -24,6 +25,294 @@ static void zero_bytes(void *ptr, usize size) {
     u8 *p = (u8 *)ptr;
     for (usize i = 0; i < size; i++) p[i] = 0;
 }
+
+/* ===== Guest 文件 hypercall 的每 VM 8.3 白名单 ===== */
+
+static int vm_file_char_valid(u8 c) {
+    if (c >= 'a' && c <= 'z') return 1;
+    if (c >= 'A' && c <= 'Z') return 1;
+    if (c >= '0' && c <= '9') return 1;
+    /* FAT 短名允许的标点；不含 '.'、空格、斜杠、反斜杠、冒号和通配符。 */
+    switch (c) {
+    case '!': case '#': case '$': case '%': case '&': case '\'':
+    case '(': case ')': case '-': case '@': case '^': case '_':
+    case '`': case '{': case '}': case '~':
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static char vm_file_upper(char c) {
+    if (c >= 'a' && c <= 'z') return (char)(c - ('a' - 'A'));
+    return c;
+}
+
+int vm_file_name_normalize(const char *name, char out11[VM_FILE_NAME_11]) {
+    if (!name || !out11) return -1;
+
+    int len = 0;
+    int dot = -1;
+    while (len < 13 && name[len] != '\0') {
+        char c = name[len];
+        if (c == '.') {
+            if (dot >= 0) return -1;   /* 多点、"."、".." 均拒绝 */
+            dot = len;
+        } else if (!vm_file_char_valid((u8)c)) {
+            return -1;                /* 分隔符、控制字符、空格、非 ASCII 等 */
+        }
+        len++;
+    }
+    if (len == 0 || len >= 13 || name[len] != '\0') return -1;
+
+    int base_len = (dot >= 0) ? dot : len;
+    int ext_len = (dot >= 0) ? len - dot - 1 : 0;
+    if (base_len < 1 || base_len > 8 || ext_len > 3) return -1;
+    if (dot == 0 || (dot >= 0 && ext_len == 0)) return -1;
+
+    char normalized[VM_FILE_NAME_11];
+    for (int i = 0; i < VM_FILE_NAME_11; i++) normalized[i] = ' ';
+    for (int i = 0; i < base_len; i++) {
+        if (i == dot) return -1;
+        normalized[i] = vm_file_upper(name[i]);
+    }
+    if (dot >= 0) {
+        for (int i = 0; i < ext_len; i++)
+            normalized[8 + i] = vm_file_upper(name[dot + 1 + i]);
+    }
+    for (int i = 0; i < VM_FILE_NAME_11; i++) out11[i] = normalized[i];
+    return 0;
+}
+
+int vm_file_name_normalize_buffer(const char *buf, u32 buf_len,
+                                  char out11[VM_FILE_NAME_11]) {
+    if (!buf || !out11 || buf_len != 64) return -1;
+
+    u32 nul = buf_len;
+    for (u32 i = 0; i < buf_len; i++) {
+        if (buf[i] == '\0') {
+            nul = i;
+            break;
+        }
+    }
+    if (nul == buf_len) return -1;
+    /* 定长 guest 缓冲中首个 NUL 后不得藏有非零路径分量。 */
+    for (u32 i = nul + 1; i < buf_len; i++) {
+        if (buf[i] != '\0') return -1;
+    }
+    return vm_file_name_normalize(buf, out11);
+}
+
+static int vm_file_policy_valid(const struct vm_file_policy *policy) {
+    return policy && (policy->enforce == 0 || policy->enforce == 1) &&
+           (policy->allow_write == 0 || policy->allow_write == 1) &&
+           policy->count <= VM_FILE_MAX_NAMES;
+}
+
+int vm_file_policy_check_norm(const struct vm_file_policy *policy, u64 op,
+                              const char norm11[VM_FILE_NAME_11], int *reason) {
+    int local_reason = VM_FILE_REASON_OK;
+    if (!reason) reason = &local_reason;
+    *reason = VM_FILE_REASON_OK;
+
+    if (!policy) {
+        *reason = VM_FILE_REASON_NO_MACHINE;
+        return VM_FILE_DECISION_DENY;
+    }
+    if (!vm_file_policy_valid(policy) || !norm11) {
+        *reason = VM_FILE_REASON_BAD_POLICY;
+        return VM_FILE_DECISION_DENY;
+    }
+    if (op != UTSM_HCALL_FILE_READ && op != UTSM_HCALL_FILE_WRITE) {
+        *reason = VM_FILE_REASON_BAD_OP;
+        return VM_FILE_DECISION_DENY;
+    }
+
+    int listed = 0;
+    for (u8 i = 0; i < policy->count; i++) {
+        int equal = 1;
+        for (int j = 0; j < VM_FILE_NAME_11; j++) {
+            if (policy->names[i][j] != norm11[j]) {
+                equal = 0;
+                break;
+            }
+        }
+        if (equal) {
+            listed = 1;
+            break;
+        }
+    }
+
+    if (!listed) {
+        *reason = VM_FILE_REASON_NOT_LISTED;
+        return policy->enforce ? VM_FILE_DECISION_DENY : VM_FILE_DECISION_AUDIT;
+    }
+    if (op == UTSM_HCALL_FILE_WRITE && !policy->allow_write) {
+        *reason = VM_FILE_REASON_WRITE_DISABLED;
+        return policy->enforce ? VM_FILE_DECISION_DENY : VM_FILE_DECISION_AUDIT;
+    }
+    return VM_FILE_DECISION_ALLOW;
+}
+
+int vm_file_policy_check(const struct vm_file_policy *policy, u64 op,
+                         const char *name, char norm11[VM_FILE_NAME_11],
+                         int *reason) {
+    int local_reason = VM_FILE_REASON_OK;
+    if (!reason) reason = &local_reason;
+    if (vm_file_name_normalize(name, norm11) != 0) {
+        *reason = VM_FILE_REASON_BAD_NAME;
+        return VM_FILE_DECISION_DENY;
+    }
+    return vm_file_policy_check_norm(policy, op, norm11, reason);
+}
+
+int vm_machine_configure_files(u32 vm_id, int enforce, int allow_write,
+                               const char *const *names, u32 count) {
+    if (vm_id >= g_machine_count || vm_id >= VM_MACHINE_MAX ||
+        g_machines[vm_id].state == VM_MACHINE_EMPTY ||
+        (enforce != 0 && enforce != 1) ||
+        (allow_write != 0 && allow_write != 1) ||
+        count > VM_FILE_MAX_NAMES || (count != 0 && !names)) {
+        return -1;
+    }
+
+    char validated[VM_FILE_MAX_NAMES][VM_FILE_NAME_11];
+    zero_bytes(validated, sizeof(validated));
+    for (u32 i = 0; i < count; i++) {
+        if (!names[i] ||
+            vm_file_name_normalize(names[i], validated[i]) != 0)
+            return -1;
+    }
+
+    /* 全部输入有效后才提交，失败不会留下半套策略。 */
+    struct vm_file_policy *policy = &g_machines[vm_id].file_policy;
+    policy->enforce = (u8)enforce;
+    policy->allow_write = (u8)allow_write;
+    policy->count = (u8)count;
+    policy->reserved = 0;
+    zero_bytes(policy->names, sizeof(policy->names));
+    for (u32 i = 0; i < count; i++) {
+        for (int j = 0; j < VM_FILE_NAME_11; j++)
+            policy->names[i][j] = validated[i][j];
+    }
+    return 0;
+}
+
+int vm_machine_configure_files_profile(enum vm_profile profile, int enforce,
+                                       int allow_write,
+                                       const char *const *names, u32 count) {
+    struct vm_machine *machine = vm_machine_find_profile(profile);
+    if (!machine) return -2;
+    return vm_machine_configure_files(machine->id, enforce, allow_write,
+                                      names, count);
+}
+
+#define VM_ST_REQUIRE(cond) do { if (!(cond)) return __LINE__; } while (0)
+
+int vm_file_policy_selftest(void) {
+    struct vm_file_policy p;
+    zero_bytes(&p, sizeof(p));
+    p.enforce = 1;
+    p.allow_write = 0;
+    p.count = 1;
+    VM_ST_REQUIRE(vm_file_name_normalize("read.txt", p.names[0]) == 0);
+
+    char n[VM_FILE_NAME_11];
+    int reason = VM_FILE_REASON_OK;
+    VM_ST_REQUIRE(vm_file_name_normalize("READ.TXT", n) == 0);
+    VM_ST_REQUIRE(vm_file_policy_check_norm(&p, UTSM_HCALL_FILE_READ,
+                                            n, &reason) ==
+                  VM_FILE_DECISION_ALLOW);
+    VM_ST_REQUIRE(reason == VM_FILE_REASON_OK);
+    VM_ST_REQUIRE(vm_file_policy_check_norm(&p, UTSM_HCALL_FILE_WRITE,
+                                            n, &reason) ==
+                  VM_FILE_DECISION_DENY);
+    VM_ST_REQUIRE(reason == VM_FILE_REASON_WRITE_DISABLED);
+
+    const char *bad[] = {
+        "", ".", "..", "../FUCK", "/FUCK", "\\FUCK", "DIR/FUCK",
+        "FUCK\\X", "FUCK\n", "FUCK\t", "FUCK TXT", " FUCK", "FUCK ",
+        ".FUCK", "FUCK.", "FUCK..TXT", "FUCK.TXT.BAK", "LONGBASENAME.TXT",
+        "FUCK.TOOLONG", "123456789", "C:FUCK", "FUCK*", "FUCK?", "FUCK.\x80"
+    };
+    for (u32 i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        VM_ST_REQUIRE(vm_file_name_normalize(bad[i], n) != 0);
+        VM_ST_REQUIRE(vm_file_policy_check(&p, UTSM_HCALL_FILE_READ, bad[i],
+                                           n, &reason) ==
+                      VM_FILE_DECISION_DENY);
+        VM_ST_REQUIRE(reason == VM_FILE_REASON_BAD_NAME);
+    }
+
+    char raw[64];
+    zero_bytes(raw, sizeof(raw));
+    raw[0] = 'F'; raw[1] = 'U'; raw[2] = 'C'; raw[3] = 'K';
+    raw[4] = '\0'; raw[5] = '.'; raw[6] = '.'; raw[7] = '/';
+    VM_ST_REQUIRE(vm_file_name_normalize_buffer(raw, sizeof(raw), n) != 0);
+    for (u32 i = 0; i < sizeof(raw); i++) raw[i] = 'A';
+    VM_ST_REQUIRE(vm_file_name_normalize_buffer(raw, sizeof(raw), n) != 0);
+    zero_bytes(raw, sizeof(raw));
+    raw[0] = 'R'; raw[1] = 'E'; raw[2] = 'A'; raw[3] = 'D';
+    raw[4] = '.'; raw[5] = 'T'; raw[6] = 'X'; raw[7] = 'T';
+    VM_ST_REQUIRE(vm_file_name_normalize_buffer(raw, sizeof(raw), n) == 0);
+
+    struct vm_file_policy other;
+    zero_bytes(&other, sizeof(other));
+    other.enforce = 1;
+    other.count = 1;
+    VM_ST_REQUIRE(vm_file_name_normalize("OTHER.DAT", other.names[0]) == 0);
+    VM_ST_REQUIRE(vm_file_policy_check_norm(&other, UTSM_HCALL_FILE_READ,
+                                            n, &reason) ==
+                  VM_FILE_DECISION_DENY);
+    VM_ST_REQUIRE(reason == VM_FILE_REASON_NOT_LISTED);
+    VM_ST_REQUIRE(vm_file_policy_check_norm(&p, UTSM_HCALL_FILE_READ,
+                                            other.names[0], &reason) ==
+                  VM_FILE_DECISION_DENY);
+
+    p.allow_write = 1;
+    VM_ST_REQUIRE(vm_file_policy_check_norm(&p, UTSM_HCALL_FILE_WRITE,
+                                            n, &reason) ==
+                  VM_FILE_DECISION_ALLOW);
+    VM_ST_REQUIRE(vm_file_policy_check_norm(&other, UTSM_HCALL_FILE_WRITE,
+                                            n, &reason) ==
+                  VM_FILE_DECISION_DENY);
+
+    p.enforce = 0;
+    p.allow_write = 0;
+    VM_ST_REQUIRE(vm_file_policy_check_norm(&p, UTSM_HCALL_FILE_READ,
+                                            other.names[0], &reason) ==
+                  VM_FILE_DECISION_AUDIT);
+    VM_ST_REQUIRE(reason == VM_FILE_REASON_NOT_LISTED);
+    VM_ST_REQUIRE(vm_file_policy_check_norm(&p, UTSM_HCALL_FILE_WRITE,
+                                            n, &reason) ==
+                  VM_FILE_DECISION_AUDIT);
+    VM_ST_REQUIRE(vm_file_policy_check(&p, UTSM_HCALL_FILE_READ,
+                                       "../FUCK", n, &reason) ==
+                  VM_FILE_DECISION_DENY);
+
+    p.enforce = 1;
+    p.allow_write = 0;
+    p.count = 0;
+    VM_ST_REQUIRE(vm_file_policy_check_norm(&p, UTSM_HCALL_FILE_READ,
+                                            n, &reason) ==
+                  VM_FILE_DECISION_DENY);
+    VM_ST_REQUIRE(vm_file_policy_check_norm(0, UTSM_HCALL_FILE_READ,
+                                            n, &reason) ==
+                  VM_FILE_DECISION_DENY);
+    VM_ST_REQUIRE(reason == VM_FILE_REASON_NO_MACHINE);
+    VM_ST_REQUIRE(vm_file_policy_check_norm(&p, UTSM_HCALL_PING,
+                                            n, &reason) ==
+                  VM_FILE_DECISION_DENY);
+    VM_ST_REQUIRE(reason == VM_FILE_REASON_BAD_OP);
+    p.count = VM_FILE_MAX_NAMES + 1;
+    VM_ST_REQUIRE(vm_file_policy_check_norm(&p, UTSM_HCALL_FILE_READ,
+                                            n, &reason) ==
+                  VM_FILE_DECISION_DENY);
+    VM_ST_REQUIRE(reason == VM_FILE_REASON_BAD_POLICY);
+
+    return 0;
+}
+
+#undef VM_ST_REQUIRE
 
 void vm_machine_registry_init(void) {
     zero_bytes(g_machines, sizeof(g_machines));
@@ -61,6 +350,10 @@ struct vm_machine *vm_machine_create(const char *name, enum vm_profile profile,
     machine->profile = profile;
     machine->state = VM_MACHINE_CREATED;
     machine->vcpu_count = vcpu_count;
+    /* 安全默认值：强制模式、只读、空白名单；主内核可随后显式配置。 */
+    machine->file_policy.enforce = 1;
+    machine->file_policy.allow_write = 0;
+    machine->file_policy.count = 0;
     for (u32 i = 0; i < vcpu_count; i++) {
         machine->vcpus[i].id = i;
         machine->vcpus[i].vpid = (u16)(1 + machine->id * VM_MACHINE_MAX_VCPUS + i);

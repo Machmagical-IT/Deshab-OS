@@ -800,26 +800,34 @@ function New-GptFat32Image([string]$SourceDir, [string]$ImagePath, [int]$SizeMB 
 # 参数与 CODE/zts/mkzts.py 对齐：name/uuid/desc/major/minor/patch/category。
 function Build-ZtsModule([string]$SourcePath, [string]$OutputPath, [string]$Name,
                          [string]$Uuid, [string]$Desc, [int]$Major, [int]$Minor,
-                         [int]$Patch, [int]$Category) {
+                         [int]$Patch, [int]$Category, [string[]]$ExtraSources = @()) {
     $outDir = Split-Path -Parent $OutputPath
     if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }
 
     $base = [System.IO.Path]::GetFileNameWithoutExtension($SourcePath)
     $obj = Join-Path $BuildTmp ($base + '.zts.o')
     $rel = Join-Path $BuildTmp ($base + '.zts.rel')
+    $objs = @()
 
     # 模块 include 面：CODE/zts/include（zts_module.h）+ UTSM 公共头
     $ztsInc = Join-Path $Root 'CODE\zts\include'
     $utsmInc = Join-Path $Root 'CODE\UTSM\include'
 
-    & $clang -target x86_64-unknown-none -std=c11 -ffreestanding -fno-builtin `
-        -fno-stack-protector -fno-pic -fno-pie -mcmodel=kernel -mno-red-zone `
-        -mno-sse -mno-sse2 -mno-mmx -msoft-float -m64 -Wall -Wextra `
-        -I $ztsInc -I $utsmInc -O2 `
-        -c $SourcePath -o $obj
-    if ($LASTEXITCODE -ne 0) { throw "failed to compile ZTS module: $SourcePath" }
+    $sources = @($SourcePath) + @($ExtraSources)
+    foreach ($src in $sources) {
+        # 多源模块使用源文件名生成对象，避免两个 sec_core.c 互相覆盖。
+        $srcBase = [System.IO.Path]::GetFileNameWithoutExtension($src)
+        $srcObj = if ($src -eq $SourcePath) { $obj } else { Join-Path $BuildTmp ($base + '.' + $srcBase + '.zts.o') }
+        & $clang -target x86_64-unknown-none -std=c11 -ffreestanding -fno-builtin `
+            -fno-stack-protector -fno-pic -fno-pie -mcmodel=kernel -mno-red-zone `
+            -mno-sse -mno-sse2 -mno-mmx -msoft-float -m64 -Wall -Wextra `
+            -I $ztsInc -I $utsmInc -O2 `
+            -c $src -o $srcObj
+        if ($LASTEXITCODE -ne 0) { throw "failed to compile ZTS module: $src" }
+        $objs += $srcObj
+    }
 
-    & $lld -r -o $rel $obj
+    & $lld -r -o $rel @objs
     if ($LASTEXITCODE -ne 0) { throw "failed to link ZTS module: $rel" }
 
     $mkzts = Join-Path $Root 'CODE\zts\mkzts.py'
@@ -1364,9 +1372,13 @@ Write-Host '[build] Building DKM session drivers...'
 Build-DkmDriver (Join-Path $Root 'CODE\DKM\shell\shell.c') (Join-Path $EspDir 'driver\session\shell.drv')
 Build-DkmDriverMulti @(
     (Join-Path $Root 'CODE\DKM\firstinit\firstinit.c'),
-    (Join-Path $Root 'CODE\DKM\firstinit\disk_grow.c')
+    (Join-Path $Root 'CODE\DKM\firstinit\disk_grow.c'),
+    (Join-Path $Root 'CODE\DKM\security\sec_core.c')
 ) (Join-Path $EspDir 'driver\session\firstinit.drv')
-Build-DkmDriver (Join-Path $Root 'CODE\DKM\login\login.c') (Join-Path $EspDir 'driver\session\login.drv')
+Build-DkmDriverMulti @(
+    (Join-Path $Root 'CODE\DKM\login\login.c'),
+    (Join-Path $Root 'CODE\DKM\security\sec_core.c')
+) (Join-Path $EspDir 'driver\session\login.drv')
 
 Write-Host '[build] Building DKM desktop driver (multi-TU)...'
 Build-DkmDriverMulti @(
@@ -1389,7 +1401,6 @@ Build-DkmDriverMulti @(
     (Join-Path $Root 'CODE\desktop\menubar.c'),
     (Join-Path $Root 'CODE\desktop\motion.c'),
     (Join-Path $Root 'CODE\desktop\pages.c'),
-    (Join-Path $Root 'CODE\desktop\prank.c'),
     (Join-Path $Root 'CODE\desktop\shell.c'),
     (Join-Path $Root 'CODE\desktop\taskbar.c'),
     (Join-Path $Root 'CODE\desktop\textures.c'),
@@ -1402,7 +1413,10 @@ Build-DkmDriverMulti @(
 # P4f: cmd（PE/EXE 兼容层前端）单源，用 Multi 版以获得 UTSM include 路径
 Build-DkmDriverMulti @((Join-Path $Root 'CODE\cmd\main.c')) (Join-Path $EspDir 'driver\session\cmd.drv')
 # P5: session（会话排序器，DSK 退役后的编排者）
-Build-DkmDriver (Join-Path $Root 'CODE\DKM\session\session.c') (Join-Path $EspDir 'driver\session\session.drv')
+Build-DkmDriverMulti @(
+    (Join-Path $Root 'CODE\DKM\session\session.c'),
+    (Join-Path $Root 'CODE\DKM\security\sec_core.c')
+) (Join-Path $EspDir 'driver\session\session.drv')
 
 # ---------- ZTS 子系统（热更新 / 动态算法） ----------
 Write-Host '[build] Building ZTS subsystem driver...'
@@ -1412,6 +1426,10 @@ Build-DkmDriverMulti @(
     (Join-Path $Root 'CODE\DKM\zts\zts_module.c'),
     (Join-Path $Root 'CODE\DKM\zts\zts_hotupdate.c'),
     (Join-Path $Root 'CODE\DKM\zts\zts_store.c'),
+    (Join-Path $Root 'CODE\DKM\zts\zts_sign.c'),
+    (Join-Path $Root 'CODE\DKM\zts\security_bus.c'),
+    (Join-Path $Root 'CODE\DKM\security\sec_core.c'),
+    (Join-Path $Root 'CODE\DKM\security\audit_ring.c'),
     (Join-Path $Root 'CODE\DKM\zts\zts_selftest.c'),
     (Join-Path $Root 'CODE\DKM\zts\zts_main.c')) (Join-Path $EspDir 'driver\misc\zts.drv')
 
@@ -1424,6 +1442,9 @@ Build-ZtsModule (Join-Path $ZtsSrcDir 'example_module.c') (Join-Path $ZtsOutDir 
     'example' '00112233445566778899aabbccddeeff' 'ZTS example v1' 1 0 0 9
 Build-ZtsModule (Join-Path $ZtsSrcDir 'example_module_v2.c') (Join-Path $ZtsOutDir '0x00000002.zts') `
     'example' '00112233445566778899aabbccddeeff' 'ZTS example v2 (hotupdate target)' 2 0 0 9
+Build-ZtsModule (Join-Path $ZtsSrcDir 'save_module.c') (Join-Path $ZtsOutDir '0x00000003.zts') `
+    'save' 'd4b7f6a239c14e8a9f652b7c1d5e8a03' 'Security baseline, audit and recovery snapshots' `
+    1 0 0 2 @((Join-Path $Root 'CODE\DKM\security\sec_core.c'))
 
 # ---------- ZT5 guest 载荷 ----------
 # 内核用 CODE/ZT5 里的预构建 knl.bin；用户程序/配置作为 boot module 预加载，

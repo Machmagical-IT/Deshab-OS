@@ -8,6 +8,34 @@
 #define VM_MACHINE_MAX_VCPUS 8
 #define VM_VCPU_HOST_STACK_SIZE 8192
 
+/* Guest 文件 hypercall 只开放 FAT32 根目录短名；每个 VM 独立保存白名单。 */
+#define VM_FILE_MAX_NAMES    8
+#define VM_FILE_NAME_11      11
+
+enum vm_file_decision {
+    VM_FILE_DECISION_DENY  = 0,
+    VM_FILE_DECISION_ALLOW = 1,
+    VM_FILE_DECISION_AUDIT = 2
+};
+
+enum vm_file_reason {
+    VM_FILE_REASON_OK = 0,
+    VM_FILE_REASON_BAD_NAME,
+    VM_FILE_REASON_NOT_LISTED,
+    VM_FILE_REASON_WRITE_DISABLED,
+    VM_FILE_REASON_NO_MACHINE,
+    VM_FILE_REASON_BAD_POLICY,
+    VM_FILE_REASON_BAD_OP
+};
+
+struct vm_file_policy {
+    u8 enforce;       /* 1 = 拒绝；0 = 审计后放行（非法名称仍拒绝） */
+    u8 allow_write;
+    u8 count;
+    u8 reserved;
+    char names[VM_FILE_MAX_NAMES][VM_FILE_NAME_11]; /* 大写、空格填充的 8.3 */
+};
+
 enum vm_profile {
     VM_PROFILE_SELFTEST = 0,
     VM_PROFILE_LINUX,
@@ -76,6 +104,7 @@ struct vm_machine {
     const char *name;
     u32 vcpu_count;
     struct ept_context ept;
+    struct vm_file_policy file_policy;
     struct vm_vcpu vcpus[VM_MACHINE_MAX_VCPUS];
 };
 
@@ -92,5 +121,37 @@ struct vm_vcpu *vm_machine_vcpu(struct vm_machine *machine, u32 vcpu_id);
 int vm_machine_profile_active(enum vm_profile profile);
 enum vm_machine_state vm_machine_active_state(void);
 void vm_machine_set_active_state(enum vm_machine_state state);
+
+/* 供主内核在创建/发现 VM 后下发 FUCK [guest] 策略。成功返回 0；
+ * vm_id 无效、参数组合非法或任一名称非严格 8.3 时返回 -1，且不改旧策略。
+ * names 为普通 NUL 结尾文件名；count 上限 8，重复项允许但无额外权限。 */
+int vm_machine_configure_files(u32 vm_id, int enforce, int allow_write,
+                               const char *const *names, u32 count);
+/* 等价配置入口：按 profile 找到第一台非 EMPTY VM；未找到返回 -2。 */
+int vm_machine_configure_files_profile(enum vm_profile profile, int enforce,
+                                       int allow_write,
+                                       const char *const *names, u32 count);
+
+/* 严格校验 NUL 结尾的根目录 8.3 名，并规范化为 11 字节。
+ * 仅允许 A-Z/a-z/0-9 与 !#$%&'()-@^_`{}~（FAT 短名字符集）；
+ * 拒绝路径分隔符、前导点、多点、空格、控制字符、非 ASCII 与超长名。 */
+int vm_file_name_normalize(const char *name, char out11[VM_FILE_NAME_11]);
+
+/* guest 定长名称缓冲版本：首 NUL 之后的所有字节必须为 0，
+ * 因而 "FUCK\0../X" 这类嵌入 NUL 伪装会被拒绝。buf_len 必须为 64。 */
+int vm_file_name_normalize_buffer(const char *buf, u32 buf_len,
+                                  char out11[VM_FILE_NAME_11]);
+
+/* 已规范化 11 字节名称的纯策略判定。 */
+int vm_file_policy_check_norm(const struct vm_file_policy *policy, u64 op,
+                              const char norm11[VM_FILE_NAME_11], int *reason);
+
+/* 普通 NUL 结尾名称的规范化 + 纯策略判定；语义同 check_norm。 */
+int vm_file_policy_check(const struct vm_file_policy *policy, u64 op,
+                         const char *name, char norm11[VM_FILE_NAME_11],
+                         int *reason);
+
+/* freestanding 纯策略自测，返回 0 = 全部通过，非 0 = 首个失败用例编号。 */
+int vm_file_policy_selftest(void);
 
 #endif

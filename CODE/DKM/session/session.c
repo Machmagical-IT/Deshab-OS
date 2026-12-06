@@ -17,6 +17,7 @@
 
 #include <stdint.h>
 #include "../dkm_shared.h"
+#include "../security/sec_core.h"
 
 /* ---- 服务签名（经总线取） ---- */
 typedef int  (*run_fn)(void);
@@ -322,6 +323,7 @@ static int session_run(void) {
     int skip_firstinit = cfg_bool("dsk", "skip_firstinit", 0);
     int load_netman    = cfg_bool("dsk", "netman", 1);
     int dev_mode       = cfg_bool("boot", "dev_mode", 0);
+    int allow_bypass   = cfg_bool("security", "allow_insecure_bypass", 0);
     const char *def_shell = cfg_str("dsk", "default_shell");
     const char *session_sel = cfg_str("dsk", "session");
 
@@ -354,11 +356,30 @@ static int session_run(void) {
 
     int is_first = 0, fi_dev_mode = 0;
     check_firstinit(&is_first, &fi_dev_mode);
-    if (fi_dev_mode) dev_mode = 1;
+    /* firstInit 第二行只保留旧 shell 自测语义，不能提升认证旁路权限。 */
     milestone(4, "firstInit check done");
 
-    /* 首次启动且未跳过 → 向导（firstinit.drv 自写 user.conf + flip firstInit.txt） */
-    if (is_first && !skip_firstinit) {
+    int bypass_firstinit = sec_bypass_allowed(dev_mode, allow_bypass, skip_firstinit);
+    int bypass_login = sec_bypass_allowed(dev_mode, allow_bypass, skip_login);
+    if (skip_firstinit && !bypass_firstinit)
+        g_log->warn("[session] SEC-E05 skip_firstinit ignored: requires dev_mode + [security] allow_insecure_bypass=1");
+    if (skip_login && !bypass_login)
+        g_log->warn("[session] SEC-E05 skip_login ignored: requires dev_mode + allow_insecure_bypass=1");
+    if (bypass_firstinit || bypass_login) {
+        sec_audit_event ev;
+        sec_bzero(&ev, sizeof(ev));
+        ev.magic = SEC_AUDIT_MAGIC; ev.event_type = SEC_AUDIT_EVENT_BYPASS;
+        ev.result = 0; ev.severity = 2;
+        const char *msg = bypass_login && bypass_firstinit ? "login+firstinit" :
+                          bypass_login ? "login" : "firstinit";
+        for (u32 i = 0; msg[i] && i + 1 < sizeof(ev.detail); i++) ev.detail[i] = msg[i];
+        int (*audit)(const sec_audit_event *) = (int (*)(const sec_audit_event *))svc("srv.security.audit");
+        if (audit) audit(&ev);
+        g_log->warn("[session] INSECURE_BYPASS_ACTIVE (development only; recorded in audit)");
+    }
+
+    /* 首次启动且未被显式开发旁路 → 向导。 */
+    if (is_first && !bypass_firstinit) {
         if (!svc("srv.firstinit.run")) {
             g_log->panic("SESSION-E01 FIRSTINIT SERVICE MISSING");
             return 0;
@@ -374,13 +395,13 @@ static int session_run(void) {
     milestone(7, "netman done");
 
     /* dev_mode：跑 shell 自动测试命令序列（母本 DSK dev_mode 行为） */
-    if (dev_mode) {
+    if (dev_mode || fi_dev_mode) {
         g_log->info("[session] dev_mode -> shell auto-test");
         run_svc("srv.shell.run");
     }
 
-    /* 登录：首次启动向导后强制重登；常规启动按 skip_login */
-    if (!skip_login && !skip_firstinit) {
+    /* 登录：skip_firstinit 不再隐式跳过登录；只有独立授权的 skip_login 生效。 */
+    if (!bypass_login) {
         if (!svc("srv.login.run")) {
             g_log->panic("SESSION-E02 LOGIN SERVICE MISSING");
             return 0;
