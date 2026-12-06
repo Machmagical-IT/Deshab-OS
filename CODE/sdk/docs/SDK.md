@@ -25,6 +25,8 @@ CODE/sdk/
 │   ├── driver.h             DKM 驱动描述符与状态机定义
 │   ├── block.h              block provider 便捷读写层
 │   ├── app.h                dsb_app_context 应用上下文初始化
+│   ├── malloc.h             malloc 家族（srv.mm.* 堆服务 shim）
+│   ├── releasepool.h        作用域释放池（POOL_BEGIN/PALLOC/POOL_END）
 │   ├── fb.h                 帧缓冲绘制原语（pixel/fill_rect/blend/rounded_rect）
 │   ├── font.h               ASCII 位图字体渲染（dsb_draw_char/dsb_draw_string）
 │   ├── cursor.h             鼠标光标 save/restore/draw
@@ -39,6 +41,7 @@ CODE/sdk/
 │   └── driver/              驱动模板（main.c）
 ├── examples/                示例代码
 │   ├── hello-app/           最小应用示例
+│   ├── releasepool-demo/    作用域释放池宏示例
 │   └── hello-driver/        最小驱动示例
 └── docs/
     └── SDK.md               本文档
@@ -98,6 +101,12 @@ ld.lld -r -o mydriver.drv mydriver.o
 
 ## 3. 应用开发
 
+> **默认规则：应用里凡是要分配临时内存，一律用 `releasepool` 宏。**
+> 把 `POOL_BEGIN` / `PALLOC` / `POOL_END` 想成 C 版的
+> `@autoreleasepool { ... }`：开池、分配、池尾统一回收。
+> 裸 `dsb_malloc` / `dsb_free` 只在“池比函数活得久”或需要跨函数传递时使用；
+> 完整规则见 §3.5。
+
 ### 3.1 入口契约
 
 DSK 加载 `.elf` 后调用 `dsk_entry(dsk_boot_context *ctx)`。应用必须：
@@ -105,6 +114,7 @@ DSK 加载 `.elf` 后调用 `dsk_entry(dsk_boot_context *ctx)`。应用必须：
 1. **校验 magic**：`ctx->magic == DSK_BOOT_MAGIC`（`0x44534B31424F4F54`，即 `"DSK1BOOT"`）。
 2. **初始化上下文**：调用 `dsb_app_init(&ac, ctx)` 提取 framebuffer、block、kernel_api。
 3. （可选）校验 `ctx->abi_version == DSK_BOOT_ABI_VERSION`。
+4. **初始化堆**：需要分配的应用必须在**每个编译单元**调用一次 `dsb_mm_init(ac.api)`（服务指针缓存是 `static`，按 TU 生效）。
 
 ```c
 #include "../../../firstInit/ascii_bitmaps.c"  /* 提供字体位图数据 */
@@ -112,10 +122,35 @@ DSK 加载 `.elf` 后调用 `dsk_entry(dsk_boot_context *ctx)`。应用必须：
 #include "deshab/font.h"                       /* 需先有位图数据源 */
 
 void dsk_entry(const dsk_boot_context *ctx) {
-    if (ctx->magic != DSK_BOOT_MAGIC) return;
+    if (ctx->magic != DSK_BOOT_MAGIC)
+        return;
+
     dsb_app_context ac;
     dsb_app_init(&ac, ctx);
-    /* ... 你的逻辑 ... */
+
+    /* 堆服务（srv.mm.*）是可选能力：缺席就提示并退出，不要硬碰总线 */
+    if (dsb_mm_init(ac.api) != 0) {
+        dsb_fill_bg(&ac, DSB_BG_PRIMARY);
+        dsb_draw_string(&ac, "srv.mm.* missing", 12, 60,
+                        DSB_ERROR, DSB_BG_PRIMARY, 12);
+        return;
+    }
+
+    /* 默认姿势：开池 -> PALLOC -> 池尾统一释放（类比 @autoreleasepool） */
+    POOL_BEGIN
+        const char *src = "Hello, Deshab!";
+        u64 n = dsb_strlen(src) + 1;
+        char *greeting = (char *)PALLOC(n);
+        if (greeting == NULL) {
+            POOL_ABORT;          /* 早退前先 drain；POOL_END 不会再执行 */
+            return;
+        }
+        dsb_memcpy(greeting, src, n);
+        dsb_draw_string(&ac, greeting, 12, 60,
+                        DSB_TEXT_PRIMARY, DSB_BG_PRIMARY, 12);
+
+        /* ... 你的逻辑 ... */
+    POOL_END
 }
 ```
 
@@ -210,7 +245,156 @@ if (dsb_input_mouse(&g_in, &cursor, ac.fb_w, ac.fb_h)) {
 > 现在调用会与常驻驱动的 IRQ handler 抢同一个端口。新代码一律用
 > `dsb_input_*`，别再照着旧示例写。
 
-### 3.5 FAT32 与网络（按需引入）
+### 3.5 内存分配：默认用 releasepool 宏
+
+SDK 没有 libc、没有 `malloc()`。应用通过 `deshab/malloc.h` 的 `dsb_*` 家族
+使用 `heap.drv` 经服务总线导出的 `srv.mm.*` 服务；`releasepool.h` 在这之上
+提供作用域释放池。`deshab/deshab.h` 伞头已经包含这两个头，无需再单独
+`#include`。
+
+**默认规则（C 版 `@autoreleasepool`）：**
+
+> 需要临时内存，就 `POOL_BEGIN` 开池、`PALLOC` 分配、`POOL_END` 关池。
+> 不要成对手写裸 `dsb_malloc` / `dsb_free`——漏一个 `free` 就是泄漏，
+> 多一个就是双重释放。句柄 API（`new_release_pool` / `palloc`）只在
+> “池比函数活得久”或需要跨函数传递时使用。
+
+池只管**当前作用域**的临时内存；`static` / 全局状态、需要跨帧存活的对象
+不要放进去——它们的生命周期比 `POOL_END` 长。
+
+#### 3.5.1 每个编译单元先初始化
+
+`dsb_mm_init` 探测并缓存 `srv.mm.alloc` / `srv.mm.free`（以及可选的
+`realloc` / `calloc` / `usable`）。缓存是 `static` 的，**每个用到
+`dsb_*` 或 `POOL_*` 的 `.c` 文件都要调用一次**：
+
+```c
+if (dsb_mm_init(ac.api) != 0) {
+    /* srv.mm.alloc / srv.mm.free 缺席：无堆可用，走设计内提示路径 */
+}
+```
+
+缺席不是 panic：分配类函数返回 `NULL`，`dsb_free(NULL)` 是 no-op。
+OOM 同样返回 `NULL`，调用方必须检查。
+
+#### 3.5.2 基本用法
+
+```c
+POOL_BEGIN
+    char *name = (char *)PALLOC(64);
+    int  *ids  = (int *)PALLOC(sizeof(int) * 16);
+    if (name == NULL || ids == NULL) {
+        POOL_ABORT;                 /* 分配失败：先 drain 再离开作用域 */
+        return -1;
+    }
+    /* 使用 name / ids ... */
+POOL_END                            /* 一次性释放 name、ids 和池本身 */
+```
+
+- `PALLOC(n)` 返回按 `sizeof(void *)` 对齐的可用内存，失败返回 `NULL`。
+- 需要更高对齐用 `PALIGNED(n, alignment)`；`alignment` 必须是 2 的幂，否则返回 `NULL`。
+- `PALLOC` 出来的指针**不要**再 `dsb_free`——池会统一释放，手动释放会造成双重释放。
+
+#### 3.5.3 早退：先 `POOL_ABORT`
+
+`POOL_END` 只会在正常走到作用域末尾时执行。任何 `return` / `goto` /
+`break` / `continue` 之前都要先 `POOL_ABORT`：
+
+```c
+POOL_BEGIN
+    char *p = (char *)PALLOC(128);
+    if (p == NULL)       { POOL_ABORT; return -1; }
+    if (!device_ready()) { POOL_ABORT; return -1; }
+    /* ... */
+POOL_END
+return 0;
+```
+
+`POOL_ABORT` 释放整池并把 `RELEASE_POOL` 置 `NULL`，所以之后即使再碰到
+`POOL_END` / `POOL_RESET` 也是安全 no-op。
+
+#### 3.5.4 循环：用 `POOL_RESET` 复用
+
+每轮都开/关池也能工作，但反复创建哨兵节点更慢。长循环用 `POOL_RESET`
+丢弃上一轮的数据节点、保留池本身：
+
+```c
+POOL_BEGIN
+    for (u32 i = 0; i < count; i++) {
+        char *line = (char *)PALLOC(256);
+        if (line == NULL) {
+            POOL_ABORT;
+            return -1;
+        }
+        /* ... 处理本轮 line ... */
+        POOL_RESET;                 /* 释放本轮分配；旧指针立即失效 */
+    }
+POOL_END
+```
+
+#### 3.5.5 嵌套
+
+`POOL_BEGIN` 会在当前块里声明一个新的 `RELEASE_POOL`，内层会**遮蔽**
+外层；内层 `POOL_END` 只释放内层：
+
+```c
+POOL_BEGIN
+    char *outer = (char *)PALLOC(32);
+
+    POOL_BEGIN
+        char *inner = (char *)PALLOC(64);
+        /* ... 只用 inner ... */
+    POOL_END                       /* 只释放 inner */
+
+    /* outer 仍然有效 */
+POOL_END
+```
+
+#### 3.5.6 句柄 API：池要跨函数/跨阶段时
+
+宏只是句柄 API 的语法糖。需要把池传给别的函数、或让池活过当前函数时，
+显式拿句柄：
+
+```c
+ReleasePool req = new_release_pool();   /* 生命周期 = 整个请求 */
+if (req == NULL)
+    return -1;
+
+char *name = (char *)palloc(req, 64);
+char *body = (char *)palloc(req, 4096);
+if (name == NULL || body == NULL) {
+    delete_release_pool(req);
+    return -1;
+}
+/* ... 处理请求 ... */
+
+delete_release_pool(req);               /* 请求结束统一释放 */
+```
+
+| 宏 | 等价展开 |
+|----|----------|
+| `POOL_BEGIN` | `{ ReleasePool RELEASE_POOL = new_release_pool();` |
+| `POOL_END` | `delete_release_pool(RELEASE_POOL); }` |
+| `POOL_ABORT` | `do { delete_release_pool(RELEASE_POOL); RELEASE_POOL = NULL; } while (0)` |
+| `POOL_RESET` | `reset_release_pool(RELEASE_POOL)` |
+| `PALLOC(n)` | `palloc(RELEASE_POOL, n)` |
+| `PALIGNED(n, a)` | `aligned_palloc(RELEASE_POOL, n, a)` |
+
+#### 3.5.7 常见错误
+
+| 错误 | 后果 | 正确做法 |
+|------|------|----------|
+| 早退没写 `POOL_ABORT` | 整池泄漏 | 每个 `return`/`goto` 前先 `POOL_ABORT` |
+| 对 `PALLOC` 结果调用 `dsb_free` | 双重释放 | 交给 `POOL_END` / `POOL_ABORT` |
+| `POOL_RESET` / `POOL_END` 后继续用旧指针 | use-after-free | 重置后重新 `PALLOC` |
+| 忘了在某个 `.c` 里 `dsb_mm_init` | 该 TU 分配全返回 `NULL` | 每个使用堆的 TU 初始化一次 |
+| `PALIGNED(n, 3)` | 返回 `NULL`（对齐非 2 的幂） | 传 2 的幂（1/2/4/…） |
+| 不检查 `PALLOC` 返回值 | 解引用 `NULL` → #PF | 分配后立即检查 |
+
+> 经验法则：**函数里出现第二个 `dsb_malloc` 时，就应该改成 `POOL_BEGIN`。**
+> 一个作用域一个池，早退 `POOL_ABORT`，循环 `POOL_RESET`。
+
+### 3.6 FAT32 与网络（按需引入）
 
 `fat32.h` 和 `net.h` 因含较大 static 缓冲（分别约 516KB 和 64KB BSS），**不在** `deshab.h` 伞头中默认包含，需显式 `#include`：
 
@@ -239,8 +423,19 @@ if (f32_read_root_file(name11, &data, &size) == 0) {
 /* 写文件 */
 f32_write_root_file(name11, my_data, my_size);
 
-/* 长路径 LFN 读取（支持子目录） */
-if (f32_read_path_lfn("system/deshab64/FUCK", &data, &size) == 0) { ... }
+/* 长路径 LFN 读取（支持子目录）：动态拼接的路径放进 releasepool。
+ * 像 name11[11] 这种固定小缓冲留在栈上即可，不必为它开池。 */
+POOL_BEGIN
+    const char *src = "system/deshab64/FUCK";
+    u64 n = dsb_strlen(src) + 1;
+    char *path = (char *)PALLOC(n);
+    if (path == NULL) {
+        POOL_ABORT;
+    } else {
+        dsb_memcpy(path, src, n);
+        if (f32_read_path_lfn(path, &data, &size) == 0) { ... }
+    }
+POOL_END
 ```
 
 **网络用法**（QEMU slirp 默认拓扑）：
@@ -255,11 +450,20 @@ if (ns_dns_resolve("example.com", &ip) == 0) {
     if (ns_ping(ip, 1, 3000, &rtt, &ttl) == 0) { /* ping 成功 */ }
 }
 
-/* TCP client */
+/* TCP client：4KB 收包缓冲放进 releasepool，避免大栈帧 */
 if (ns_tcp_connect(ip, 80, 5000) == 0) {
-    ns_tcp_send((const u8*)"GET / HTTP/1.0\r\n\r\n", 18);
-    u8 buf[4096];
-    int n = ns_tcp_recv(buf, sizeof(buf), 5000);
+    POOL_BEGIN
+        char *req = (char *)PALLOC(18);
+        char *buf = (char *)PALLOC(4096);
+        if (req == NULL || buf == NULL) {
+            POOL_ABORT;              /* 分配失败：drain 后走错误处理 */
+        } else {
+            dsb_memcpy(req, "GET / HTTP/1.0\r\n\r\n", 18);
+            ns_tcp_send((const u8 *)req, 18);
+            int n = ns_tcp_recv((u8 *)buf, 4096, 5000);
+            (void)n;                 /* n < 0 为错误，否则为字节数 */
+        }
+    POOL_END
     ns_tcp_close();
 }
 ```
@@ -463,6 +667,8 @@ if (api->bus->probe("srv.fs.ext4.read", &fn, &ver) != 0) {
 | 头文件 | 用途 | 关键 API |
 |--------|------|----------|
 | `app.h` | 应用上下文 | `dsb_app_context` / `dsb_app_init()` |
+| `malloc.h` | 堆分配（`srv.mm.*` 服务） | `dsb_mm_init()` / `dsb_malloc/free/realloc/calloc/usable_size` |
+| `releasepool.h` | 作用域释放池（**默认分配方式**） | `POOL_BEGIN/END/ABORT/RESET` / `PALLOC/PALIGNED` / `new_release_pool/palloc/...` |
 | `fb.h` | 帧缓冲绘制 | `dsb_pixel/fill_rect/fill_bg/fill_rounded_rect/rect_outline/blend` |
 | `font.h` | 字体渲染 | `dsb_draw_char/dsb_draw_string`（需先提供 `g_ascii` 位图源） |
 | `cursor.h` | 鼠标光标 | `dsb_cursor` / `dsb_cursor_init/save/restore/draw` |
@@ -481,7 +687,7 @@ if (api->bus->probe("srv.fs.ext4.read", &fn, &ver) != 0) {
 
 | 头文件 | 包含范围 |
 |--------|----------|
-| `deshab.h` | 基础层 + ABI 层 + 应用层（不含 `fat32.h` / `net.h` / `font.h`） |
+| `deshab.h` | 基础层 + ABI 层 + 应用层（含 `malloc.h` / `releasepool.h`；不含 `fat32.h` / `net.h` / `font.h`） |
 
 > `font.h` 需先提供位图数据源（`#include "ascii_bitmaps.c"`），故不在伞头中默认包含。
 
