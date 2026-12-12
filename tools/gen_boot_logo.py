@@ -38,7 +38,9 @@ def corner_background(image: Image.Image) -> int:
     for cx, cy in ((2, 2), (width - 3, 2), (2, height - 3), (width - 3, height - 3)):
         for dy in range(-2, 3):
             for dx in range(-2, 3):
-                r, g, b, _ = pixels[cx + dx, cy + dy]
+                x = min(width - 1, max(0, cx + dx))
+                y = min(height - 1, max(0, cy + dy))
+                r, g, b, _ = pixels[x, y]
                 red += r
                 green += g
                 blue += b
