@@ -67,7 +67,7 @@ static u32 spl_read_u32_le(const u8 *p) {
 
 static int spl_parse_image(void *data, u64 size) {
     const u8 *p = (const u8 *)data;
-    static const char magic[8] = { 'D', 'E', 'S', 'H', 'L', 'O', 'G', '1' };
+    static const char magic[8] = { 'D', 'E', 'S', 'H', 'L', 'O', 'G', 'O' };
     if (!p || size < SPLASH_HEADER_SIZE) return -1;
     for (int i = 0; i < 8; i++) {
         if (p[i] != (u8)magic[i]) return -2;
@@ -112,7 +112,7 @@ static void spl_blit(int x0, int y0, int x1, int y1) {
 static void spl_draw_image(void) {
     u32 bg = g_image_bg & 0x00FFFFFFu;
     usize screen_pixels = (usize)g_sw * (usize)g_sh;
-    for (usize i = 0; i < screen_pixels; i++) g_spl_back[i] = bg;
+    for (usize i = 0; i < screen_pixels; i++) g_spl_back[i] = 0xFF000000u | bg;
 
     /* 等比完整显示；小图不强行放大，避免模糊。 */
     u64 sx = (u64)g_sw * 256u / g_image_w;
@@ -139,13 +139,13 @@ static void spl_draw_image(void) {
             u32 fx = (u32)(((u64)dx * g_image_w << 8) / (u32)dw);
             u32 sx0 = fx >> 8;
             u32 fxx = fx & 0xFF;
+            if (sx0 >= g_image_w) sx0 = g_image_w - 1;
             u32 sx1 = sx0 + 1 < g_image_w ? sx0 + 1 : sx0;
-            if (sx0 >= g_image_w) sx0 = sx1 = g_image_w - 1;
 
             const u8 *p00 = g_image_rgba + (((u64)sy0 * g_image_w + sx0) * 4u);
-            const u8 *p10 = p00 + 4;
+            const u8 *p10 = g_image_rgba + (((u64)sy0 * g_image_w + sx1) * 4u);
             const u8 *p01 = g_image_rgba + (((u64)sy1 * g_image_w + sx0) * 4u);
-            const u8 *p11 = p01 + 4;
+            const u8 *p11 = g_image_rgba + (((u64)sy1 * g_image_w + sx1) * 4u);
 
             u32 rtop = ((u32)p00[0] * (256 - fxx) + (u32)p10[0] * fxx) >> 8;
             u32 rbot = ((u32)p01[0] * (256 - fxx) + (u32)p11[0] * fxx) >> 8;
