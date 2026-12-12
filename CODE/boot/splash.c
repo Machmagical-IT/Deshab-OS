@@ -30,6 +30,8 @@ static const char *g_stage = "INITIALIZING";
 static u32 g_image_w, g_image_h;
 static const u8 *g_image_rgba;
 static u32 g_image_bg;
+static void *g_image_data;
+static u64 g_image_pages;
 
 /* fs_read 定义在 main.c 的 splash include 之后，这里提前声明。 */
 static int fs_read(const char *path, void **out, u64 *out_size, int need);
@@ -191,8 +193,26 @@ static void splash_phase(u32 q, const char *label) {
     splash_stage(label);
 }
 
+static void spl_release_image(void) {
+    if (g_image_data && g_image_pages) {
+        BS->FreePages((EFI_PHYSICAL_ADDRESS)(usize)g_image_data, (usize)g_image_pages);
+    }
+    g_image_data = 0;
+    g_image_pages = 0;
+    g_image_rgba = 0;
+    g_image_w = g_image_h = 0;
+}
+
 static void splash_begin(void) {
-    if (!g_fb || !g_fb_w || !g_fb_h) return;
+    g_spl_on = 0;
+    g_spl_failed = 0;
+    g_spl_back = 0;
+    g_image_data = 0;
+    g_image_pages = 0;
+    if (!g_fb || !g_fb_w || !g_fb_h) {
+        log2("[boot] WARN: GOP unavailable; skip boot logo and continue", 0);
+        return;
+    }
     g_sw = (int)g_fb_w;
     g_sh = (int)g_fb_h;
     g_tsc_ms = spl_tsc_calibrate();
@@ -202,26 +222,35 @@ static void splash_begin(void) {
     void *raw = 0;
     u64 raw_size = 0;
     if (fs_read(SPLASH_IMAGE_PATH, &raw, &raw_size, 1) != 0) {
-        log2("[boot] ERROR: cannot read " SPLASH_IMAGE_PATH, 0);
+        log2("[boot] WARN: boot logo unavailable; continue without splash", 0);
         g_spl_failed = 1;
+        spl_release_image();
         return;
     }
+    g_image_data = raw;
+    g_image_pages = (raw_size + EFI_PAGE_SIZE - 1) / EFI_PAGE_SIZE;
+    if (!g_image_pages) g_image_pages = 1;
+
     int rc = spl_parse_image(raw, raw_size);
     if (rc != 0) {
-        log_hex2("[boot] ERROR: invalid boot logo rc=", (u64)(usize)rc);
+        log_hex2("[boot] WARN: invalid boot logo; continue without splash rc=",
+                 (u64)(usize)rc);
         g_spl_failed = 1;
+        spl_release_image();
         return;
     }
 
     usize bytes = (usize)g_sw * (usize)g_sh * 4u;
     g_spl_back = (u32 *)alloc_pages(bytes);
     if (!g_spl_back) {
-        log2("[boot] WARN: splash buffer unavailable", 0);
+        log2("[boot] WARN: splash buffer unavailable; continue without logo", 0);
+        spl_release_image();
         return;
     }
 
     spl_draw_image();
     spl_blit(0, 0, g_sw, g_sh);
+    spl_release_image();
     g_spl_on = 1;
 }
 
