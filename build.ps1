@@ -850,18 +850,37 @@ function Build-ZtsModule([string]$SourcePath, [string]$OutputPath, [string]$Name
 }
 
 # 根目录 ohMyLogo.png -> ESP/system/boot-logo.rgba，供 UEFI 引导器直接显示。
-# 每次构建都从原图重新生成，避免替换 PNG 后继续使用旧的 RGBA 缓存。
+# 开机图片是可选资产：缺失或转换失败不得阻断系统构建；同时删除旧 RGBA，
+# 防止本次无图却把上一次的图片打进新镜像。
 function Build-BootLogoAsset {
     $logoSrc = Join-Path $Root 'ohMyLogo.png'
     $gen = Join-Path $Root 'tools\gen_boot_logo.py'
     $logoOut = Join-Path $EspDir 'system\boot-logo.rgba'
-    if (-not (Test-Path -LiteralPath $logoSrc)) { throw "Missing boot logo source: $logoSrc" }
-    if (-not (Test-Path -LiteralPath $gen)) { throw "Missing boot logo converter: $gen" }
-    $python = Find-Python
-    if (-not $python) { throw 'Python with Pillow is required to generate boot-logo.rgba' }
-    & $python $gen $logoSrc $logoOut
-    if ($LASTEXITCODE -ne 0) { throw "failed to generate boot logo: $logoSrc" }
-    if (-not (Test-Path -LiteralPath $logoOut)) { throw "boot logo was not generated: $logoOut" }
+    if (Test-Path -LiteralPath $logoOut) { Remove-Item -LiteralPath $logoOut -Force }
+
+    $reason = $null
+    if (-not (Test-Path -LiteralPath $logoSrc)) {
+        $reason = "source image not found: $logoSrc"
+    } elseif (-not (Test-Path -LiteralPath $gen)) {
+        $reason = "converter not found: $gen"
+    } else {
+        $python = Find-Python
+        if (-not $python) {
+            $reason = 'Python/Pillow not found'
+        } else {
+            & $python $gen $logoSrc $logoOut
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $logoOut)) {
+                $reason = "image conversion failed: $logoSrc"
+            }
+        }
+    }
+
+    if ($reason) {
+        if (Test-Path -LiteralPath $logoOut) { Remove-Item -LiteralPath $logoOut -Force }
+        Write-Host "[build] WARNING: boot logo disabled ($reason); system build continues"
+    } else {
+        Write-Host "[build] Boot logo asset: $logoOut"
+    }
 }
 
 # CODE/boot/main.c -> SYSTEM/ESP/EFI/BOOT/BOOTX64.EFI
