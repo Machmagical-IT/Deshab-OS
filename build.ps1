@@ -849,13 +849,13 @@ function Build-ZtsModule([string]$SourcePath, [string]$OutputPath, [string]$Name
     Write-Host "[build] ZTS module: $OutputPath"
 }
 
-# 根目录 LOGO.png -> ESP/system/LOGO.rgba，供 UEFI 引导器直接显示。
+# 根目录 ohMyLogo.png -> ESP/system/boot-logo.rgba，供 UEFI 引导器直接显示。
 # 开机图片是可选资产：缺失或转换失败不得阻断系统构建；同时删除旧 RGBA，
 # 防止本次无图却把上一次的图片打进新镜像。
 function Build-BootLogoAsset {
-    $logoSrc = Join-Path $Root 'LOGO.png'
+    $logoSrc = Join-Path $Root 'ohMyLogo.png'
     $gen = Join-Path $Root 'tools\gen_boot_logo.py'
-    $logoOut = Join-Path $EspDir 'system\LOGO.rgba'
+    $logoOut = Join-Path $EspDir 'system\boot-logo.rgba'
     if (Test-Path -LiteralPath $logoOut) { Remove-Item -LiteralPath $logoOut -Force }
 
     $reason = $null
