@@ -1,6 +1,6 @@
 /* splash.c — Deshab 引导器静态图片开机画面（由 main.c 直接 #include）
  *
- * 根目录 ohMyLogo.png 由构建脚本转换为 SYSTEM/ESP/system/boot-logo.rgba。
+ * 根目录 LOGO.png 由构建脚本转换为 SYSTEM/ESP/system/LOGO.rgba。
  * 文件头为 24 字节："DESHLOGO" + 宽 + 高 + 背景 RGB + 保留字段，
  * 后续像素为自上而下的 R,G,B,A 字节流。UEFI 引导器不依赖 PNG 解码器。
  *
@@ -8,7 +8,7 @@
  * 百分比、进度条或转圈。装载计数与计时变量保留给 main.c 的既有统计。
  */
 
-#define SPLASH_IMAGE_PATH "/system/boot-logo.rgba"
+#define SPLASH_IMAGE_PATH "/system/LOGO.rgba"
 #define SPLASH_HEADER_SIZE 24
 
 static inline u64 spl_rdtsc(void) {
