@@ -849,46 +849,11 @@ function Build-ZtsModule([string]$SourcePath, [string]$OutputPath, [string]$Name
     Write-Host "[build] ZTS module: $OutputPath"
 }
 
-# 根目录 LOGO.png -> ESP/system/LOGO.rgba，供 UEFI 引导器直接显示。
-# 开机图片是可选资产：缺失或转换失败不得阻断系统构建；同时删除旧 RGBA，
-# 防止本次无图却把上一次的图片打进新镜像。
-function Build-BootLogoAsset {
-    $logoSrc = Join-Path $Root 'LOGO.png'
-    $gen = Join-Path $Root 'tools\gen_boot_logo.py'
-    $logoOut = Join-Path $EspDir 'system\LOGO.rgba'
-    if (Test-Path -LiteralPath $logoOut) { Remove-Item -LiteralPath $logoOut -Force }
-
-    $reason = $null
-    if (-not (Test-Path -LiteralPath $logoSrc)) {
-        $reason = "source image not found: $logoSrc"
-    } elseif (-not (Test-Path -LiteralPath $gen)) {
-        $reason = "converter not found: $gen"
-    } else {
-        $python = Find-Python
-        if (-not $python) {
-            $reason = 'Python/Pillow not found'
-        } else {
-            & $python $gen $logoSrc $logoOut
-            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $logoOut)) {
-                $reason = "image conversion failed: $logoSrc"
-            }
-        }
-    }
-
-    if ($reason) {
-        if (Test-Path -LiteralPath $logoOut) { Remove-Item -LiteralPath $logoOut -Force }
-        Write-Host "[build] WARNING: boot logo disabled ($reason); system build continues"
-    } else {
-        Write-Host "[build] Boot logo asset: $logoOut"
-    }
-}
-
 # CODE/boot/main.c -> SYSTEM/ESP/EFI/BOOT/BOOTX64.EFI
 # clang 走 windows-msvc target（EFI ABI），lld-link 产出 PE32+ EFI application。
 # 引导器负责读 ESP、建页表、伪造 Limine 响应、ExitBootServices 后跳 UTSM，
 # 因此它必须早于打包生成，且产物落在 p1 FAT32 上。
 function Build-EfiBootStub {
-    Build-BootLogoAsset
     $src = Join-Path $Root 'CODE\boot\main.c'
     if (-not (Test-Path $src)) { throw "Missing EFI bootloader source: $src" }
 
