@@ -224,6 +224,9 @@ static int fs_read(const char *path, void **out, u64 *out_size, int need) {
         if (st != EFI_SUCCESS || chunk == 0) {
             log_hex2("[boot]   read st=", st);
             log_hex2("[boot]   read got=", got);
+            /* 读取中途失败时 out 不会回传，调用方无法释放 dst。 */
+            BS->FreePages((EFI_PHYSICAL_ADDRESS)(usize)dst,
+                          (usize)(1 + (size - 1) / EFI_PAGE_SIZE));
             f->Close(f); return -5;
         }
         got += chunk;
