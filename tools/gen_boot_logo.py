@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert the repository root ohMyLogo.png into the bootloader RGBA format.
+"""Convert the repository root LOGO.png into the bootloader RGBA format.
 
 Output layout (little-endian):
     magic[8] = b"DESHLOGO"
@@ -24,8 +24,8 @@ except ImportError:
     sys.exit(1)
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_SRC = ROOT / "ohMyLogo.png"
-DEFAULT_DST = ROOT / "SYSTEM" / "ESP" / "system" / "boot-logo.rgba"
+DEFAULT_SRC = ROOT / "LOGO.png"
+DEFAULT_DST = ROOT / "SYSTEM" / "ESP" / "system" / "LOGO.rgba"
 MAGIC = b"DESHLOGO"
 HEADER_SIZE = 24
 
