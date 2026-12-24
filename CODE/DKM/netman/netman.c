@@ -584,7 +584,9 @@ static int dns_query_a(u32 index, const u8 dst_mac[6], u32 dns_ip, const char *n
     u16 udpck=udp_checksum_ipv4(ip,udp,udp_len); udp[6]=(u8)(udpck>>8); udp[7]=(u8)udpck;
     nm_log("[netman] DNS: query example.com A");
     if (g_net->tx(index, g_pktbuf, 14+ip_len) != 0) return -1;
-    for (u32 attempt=0; attempt<240000; attempt++) {
+    /* A calibrated delay_spin(300) waits 1 ms. This external diagnostic
+     * runs before session startup; an isolated LAN must still get a desktop. */
+    for (u32 attempt=0; attempt<1500; attempt++) {
         u32 rlen=0;
         int rc=g_net->rx_poll(index,g_rxbuf,sizeof(g_rxbuf),&rlen);
         if (rc==0 && rlen>=14+20+8+12 && g_rxbuf[12]==0x08 && g_rxbuf[13]==0x00) {
@@ -672,7 +674,8 @@ static int network_full_connect(u32 index, const u8 mac[6], const net_conf *cfg)
     u32 resolved=0;
     rc = dns_query_a(index, gw_mac, g_dns_ip, "example.com", &resolved);
     nm_log_hex("[netman] DNS final rc=", (u64)(i8)rc);
-    return rc;
+    if (rc != 0) nm_log("[netman] external DNS probe failed; local lease retained");
+    return 0;
 }
 
 /* 检查设备名是否匹配配置的 device 字段。

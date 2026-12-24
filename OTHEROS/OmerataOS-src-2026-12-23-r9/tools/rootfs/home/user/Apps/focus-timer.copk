@@ -1,0 +1,12 @@
+OMERATAPKG1
+id=focus-timer
+name=Focus Timer
+version=1.0
+author=Omerata
+icon=13
+width=420
+height=300
+button=Start focus
+body=A calm 25-minute Pomodoro timer.
+sha256=ddaf77f5132b562549e1baf50b1073cc3116d87d22e342788181f66a46d46743
+sig=125e20f8f5cb089cb12d278aaa14ad388392797b97040098aa54942f58757762

@@ -1,0 +1,12 @@
+OMERATAPKG1
+id=aurora-notes
+name=Aurora Notes
+version=1.0
+author=Omerata
+icon=10
+width=520
+height=360
+button=New note
+body=Frosted pages, local autosave, quiet writing.
+sha256=a4cc6e19d485592a9eec45538467a56bfe6a26c7dfda056cab9cafe940da338a
+sig=ade22c54cfe1a006de0bce1b159b128aeaede9886f0ef411b3a70c3a2977b0e3

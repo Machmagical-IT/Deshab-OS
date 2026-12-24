@@ -64,17 +64,22 @@ int utsm_create_segment(utsm_process_context *process, u64 size, u32 flags, utsm
     utsm_dirty_init(desc, pages);
     utsm_dmp_init(dmp, desc, slot);
 
-    out_cap->segment_slot = slot;
-    out_cap->generation = desc->generation;
-    out_cap->rights = 0;
-    if (flags & UTSM_SEG_F_READ) out_cap->rights |= UTSM_RIGHT_READ;
-    if (flags & UTSM_SEG_F_WRITE) out_cap->rights |= UTSM_RIGHT_WRITE;
-    if (flags & UTSM_SEG_F_EXEC) out_cap->rights |= UTSM_RIGHT_EXEC;
-    if (flags & UTSM_SEG_F_DMA) out_cap->rights |= UTSM_RIGHT_DMA;
-    out_cap->epoch = (u32)desc->key_epoch;
-    out_cap->uuid_digest = digest_uuid(desc->segment_uuid);
-    out_cap->auth_tag = out_cap->uuid_digest ^ digest_uuid(process->process_uuid) ^ desc->key_epoch;
+    utsm_capability tmpl;
+    for (u32 i = 0; i < sizeof(tmpl) / sizeof(u64); i++) ((u64 *)&tmpl)[i] = 0;
+    tmpl.segment_slot = slot;
+    tmpl.generation = desc->generation;
+    if (flags & UTSM_SEG_F_READ) tmpl.rights |= UTSM_RIGHT_READ;
+    if (flags & UTSM_SEG_F_WRITE) tmpl.rights |= UTSM_RIGHT_WRITE;
+    if (flags & UTSM_SEG_F_EXEC) tmpl.rights |= UTSM_RIGHT_EXEC;
+    if (flags & UTSM_SEG_F_DMA) tmpl.rights |= UTSM_RIGHT_DMA;
+    tmpl.epoch = (u32)desc->key_epoch;
+    tmpl.uuid_digest = digest_uuid(desc->segment_uuid);
 
-    process->capability_count++;
+    int rc = utsm_process_grant_cap(process, tmpl, out_cap);
+    if (rc != UTSM_OK) {
+        /* 授权失败不能留下可被其他路径发现的 ACTIVE 段。 */
+        desc->state = UTSM_SEG_FREE;
+        return rc;
+    }
     return UTSM_OK;
 }

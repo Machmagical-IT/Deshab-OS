@@ -18,19 +18,9 @@ set "S_RT=missing"
 if exist "%SCRIPT_DIR%deshab-realtest.img" set "S_RT=ok"
 set "S_NE=missing"
 if exist "%SCRIPT_DIR%deshab-ne.img" set "S_NE=ok"
-if not defined VARIANT (
-    echo [qemu] Select image variant to boot:
-    echo   1. dev      ^(deshab-dev.img, debug all on, auto test, panic=strict^) [%S_DEV%]
-    echo   2. release  ^(deshab-release.img, desktop + login, panic=strict^) [%S_REL%]
-    echo   3. realtest ^(deshab-realtest.img, release options, panic=strict^) [%S_RT%]
-    echo   4. ne       ^(deshab-ne.img, release options, panic=fallback^) [%S_NE%]
-    set /p CHOICE="Choice [1-4, Enter=first existing]: "
-    if "!CHOICE!"=="1" set "VARIANT=dev"
-    if "!CHOICE!"=="2" set "VARIANT=release"
-    if "!CHOICE!"=="3" set "VARIANT=realtest"
-    if "!CHOICE!"=="4" set "VARIANT=ne"
-)
-REM Enter (no choice) or missing image: pick the first existing of dev/release/ne/realtest
+REM No interactive prompt: double-clicking must not sit waiting for input.
+REM Pass a variant as argument (run_qemu.bat release) to override; default = dev.
+REM Picks the first existing of dev/release/ne/realtest.
 if not defined VARIANT if exist "%SCRIPT_DIR%deshab-dev.img" set "VARIANT=dev"
 if not defined VARIANT if exist "%SCRIPT_DIR%deshab-release.img" set "VARIANT=release"
 if not defined VARIANT if exist "%SCRIPT_DIR%deshab-ne.img" set "VARIANT=ne"
@@ -92,14 +82,29 @@ if not defined SH_WSL (
 
 echo [qemu] WSL image: %IMG_WSL%
 echo [qemu] Display: sdl
-echo [qemu] If no window appears: run "wsl --shutdown" then retry (stale WSLg session).
-REM WSLg windows can open behind the console; activate the QEMU window once it exists
-start "" /b powershell -NoProfile -WindowStyle Hidden -Command "Add-Type -AssemblyName Microsoft.VisualBasic; for($i=0;$i -lt 60;$i++){ Start-Sleep -Milliseconds 500; $p=Get-Process msrdc -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like '*QEMU*' } | Select-Object -First 1; if($p){ [Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null; break } }"
-wsl bash "%SH_WSL%" %VARIANT%
-set "RC=%ERRORLEVEL%"
-REM Double-click closes the window on exit: pause on failure so the error stays visible
-if not "%RC%"=="0" (
-    echo [qemu] QEMU launcher exited with code %RC%.
-    pause
+REM Do not kill WSL/WSLg (msrdc) on every run: doing so tears down the RDP
+REM input/render session under the user and leaves the new QEMU window with
+REM unresponsive mouse/keyboard.  run_qemu_kvm.sh handles stale QEMU instances
+REM for this image itself.
+REM Do not attach QEMU's -serial stdio to the console: the boot log volume can
+REM block or be paused by Windows console QuickEdit, freezing the VM on the
+REM splash screen.  Redirect serial to a file instead.
+set "SERLOG=%SCRIPT_DIR%..\.build_tmp\qemu-serial.log"
+set "QEMU_SERIAL_LOG=%SERLOG%"
+if defined WSLENV (
+    set "WSLENV=%WSLENV%:QEMU_SERIAL_LOG/p"
+) else (
+    set "WSLENV=QEMU_SERIAL_LOG/p"
 )
-endlocal & exit /b %RC%
+REM Launch QEMU detached from this console. Keeping a cmd console attached
+REM breaks WSLg/SDL input focus (mouse/keyboard land on the console window);
+REM detaching also lets this launcher window close immediately.
+powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command "Start-Process -WindowStyle Hidden -FilePath 'wsl.exe' -ArgumentList @('bash','%SH_WSL%','%VARIANT%')"
+if errorlevel 1 (
+    echo [qemu] failed to start detached WSL launcher.
+    pause
+    exit /b 1
+)
+REM Bring the new WSLg QEMU window to the foreground/move it on-screen.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%show_qemu_window.ps1" -Wait 20
+endlocal & exit /b 0

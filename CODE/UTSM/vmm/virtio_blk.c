@@ -976,7 +976,7 @@ static u32 xrootfs_blk_handle_chain(struct virtq_desc *desc, u16 head, u32 qnum)
         }
         if (g_xrootfs_data) {
             bytes_done = vblk_copy_from_image(&req, g_xrootfs_data, g_xrootfs_size);
-        } else if (g_xrootfs_nclus) {
+        } else if (g_xrootfs_ext4 || g_xrootfs_nclus) {
             bytes_done = xrootfs_copy_disk(&req, 0);
             if (bytes_done == (u32)-1) {
                 result = VIRTIO_BLK_S_IOERR;
@@ -995,7 +995,7 @@ static u32 xrootfs_blk_handle_chain(struct virtq_desc *desc, u16 head, u32 qnum)
         }
         if (g_xrootfs_data) {
             bytes_done = vblk_copy_to_image(&req, g_xrootfs_data, g_xrootfs_size);
-        } else if (g_xrootfs_nclus) {
+        } else if (g_xrootfs_ext4 || g_xrootfs_nclus) {
             if (xrootfs_copy_disk(&req, 1) == (u32)-1)
                 result = VIRTIO_BLK_S_IOERR;
         } else {

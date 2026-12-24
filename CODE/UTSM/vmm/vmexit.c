@@ -16,6 +16,15 @@
 #include <utsm/guest_progress.h>
 #include "../arch/x86_64/limine.h"
 
+/* 最近 VM-Exit 环形缓冲：异常发生时倒出，定位崩溃前的执行轨迹。 */
+static u64 g_exq_rip[1024];
+static u16 g_exq_rsn[1024];
+static u32 g_exq_idx;
+
+/* 最近 INVLPG 的目标地址环形缓冲（诊断 winload unmap VA 范围）。 */
+static u64 g_invpg_q[256];
+static u32 g_invpg_idx;
+
 /* VM-Exit 处理器：从 VMCS 读取 exit reason 与 guest 状态，分发处理。
  *
  * Phase 1.1：处理 HLT（终止 guest）、EPT violation（动态映射）、异常。
@@ -41,6 +50,9 @@ extern void vmx_vmresume_wrapper(void);
 extern int  serial_try_read(void);
 extern u64  serial_tsc_per_ms(void);
 extern void serial_putc(char c);
+
+static int guest_fetch_at_cr3(u64 gva, u8 *buf, u64 len, u64 cr3);
+static u64 rdtsc_local(void);
 
 static u64 g_vmexit_count;
 static u64 g_linux_tracked_cr3;
@@ -188,10 +200,24 @@ static int handle_hlt(u64 rip, u64 instr_len, int *out_resume) {
 /* 按需为普通 guest RAM GPA 分配一个 HPA 页并映射。返回 0 成功。 */
 static int ept_map_guest_ram_page(u64 gpa_page) {
     dkm_dma_buffer buf;
-    if (dma_alloc_pages(1, EPT_PAGE_SIZE, 0, &buf) != 0) {
+    if (dma_alloc_guest_pages(1, EPT_PAGE_SIZE, &buf) != 0) {
         log_error("[VMEXIT] OOM for guest RAM page");
-        panic_full("VMX-E10 OOM FOR GUEST RAM PAGE", "dma_alloc_pages failed for a demand mapped guest ram page", 0);
+        panic_full("VMX-E10 OOM FOR GUEST RAM PAGE", "dma_alloc_guest_pages failed for a demand mapped guest ram page", 0);
         return -1;
+    }
+    /* 限频打印内核/高 GPA 区域映射（每个高 2MB 限 1 次） */
+    {
+        static u32 high_seen[2048];
+        static u32 high_cnt = 0;
+        u32 slot = (gpa_page >> 12) & 0x7FF;
+        if (gpa_page >= 0x70000000 && gpa_page < 0x100000000 && high_seen[slot] < 2) {
+            high_seen[slot]++;
+            high_cnt++;
+            if (high_cnt < 128) {
+                log_hex64("[WIN-EPT-MAP] high-gpa=", gpa_page);
+                log_hex64("[WIN-EPT-MAP] high-hpa=", buf.phys);
+            }
+        }
     }
     if (ept_map_range(gpa_page, buf.phys, EPT_PAGE_SIZE, EPT_RWX) != 0) {
         log_error("[VMEXIT] EPT map guest RAM page failed");
@@ -226,6 +252,23 @@ static int g_pic_icw_need4 = 0;
 static u32 g_irq_skip_logs;
 static u32 g_irq_inject_logs;
 
+/* W2 IRQ 注入取证：记录每次注入后的第一个 VM-exit，比较 EOI 计数。
+ * 若 guest 收到并处理了中断，1ms 抢占定时器 exit 时 EOI 已增加；
+ * eoi 不变说明事件可能根本没送达（phantom injection），或 ISR 未 EOI。
+ * 每 4096 次 0xD1 注入额外打印一次完整快照。 */
+static struct {
+    int armed;
+    int sample;
+    u8 vec;
+    u64 tsc;
+    u64 rip;
+    u64 rflags;
+    u32 isr6;
+    u32 accept;
+    u32 eoi;
+} g_wininj;
+static u32 g_wininj_miss_logs;
+
 #define GUEST_INTR_STI   (1ULL << 0)
 #define GUEST_INTR_MOVSS (1ULL << 1)
 
@@ -250,9 +293,44 @@ int g_linux_no_irq_inject;   /* 临时诊断：file 操作期间禁止向 guest 
 
 static void maybe_inject_irq(void) {
     if (g_linux_no_irq_inject) return;
-    if (g_pending_head == g_pending_tail) return;
+    int windows = vm_machine_profile_active(VM_PROFILE_WINDOWS);
+    int windows_irr = -1;
+    if (windows) {
+        windows_irr = windows_platform_pending_irq();
+        /* A device vector stuck at the head of the shared legacy
+         * queue must not hide this vCPU's own LAPIC IRR: with the
+         * old ordering a blocked 0x2F (TPR 0x20/0xC0) stayed at the
+         * head forever and the AP never saw the broadcast 0xE1. */
+        if (windows_irr >= 0 &&
+            !windows_platform_irq_allowed((u8)windows_irr))
+            windows_irr = -1;
+    }
+    if (windows_irr < 0 && g_pending_head == g_pending_tail) {
+        return;
+    }
+    /* VM_ENTRY_INTERRUPT_INFO holds one event.  An exception reinjected by
+     * handle_exception() (notably #PF with its error code) must not be
+     * replaced by a pending external IRQ: doing so drops the exception
+     * before guest entry and re-exits at the same faulting instruction
+     * forever.  Keep the IRQ queued until the next successful entry. */
+    if (vmx_vmcs_read(VMCS_VM_ENTRY_INTERRUPT_INFO) & (1ULL << 31)) {
+        if (vm_machine_profile_active(VM_PROFILE_WINDOWS)) {
+            static u32 win_irq_event_busy;
+            win_irq_event_busy++;
+            if (win_irq_event_busy <= 64 ||
+                (win_irq_event_busy & 0xFFFF) == 0) {
+                log_hex64("[WINT] irq blocked event=",
+                          vmx_vmcs_read(VMCS_VM_ENTRY_INTERRUPT_INFO));
+                log_hex64("[WINT] blocked accept=",
+                          windows_platform_irq_accept_count());
+                log_hex64("[WINT] blocked eoi=",
+                          windows_platform_eoi_count());
+            }
+        }
+        return;
+    }
 
-    u8 vec = g_pending_vectors[g_pending_head];
+    u8 vec = windows_irr >= 0 ? (u8)windows_irr : g_pending_vectors[g_pending_head];
 
     /* IMR：vector = ICW2 基址 + irq。基址未写入前按 0x30。 */
     if (vec >= g_pic_vec_base && vec < (u8)(g_pic_vec_base + 8)) {
@@ -276,16 +354,57 @@ static void maybe_inject_irq(void) {
     /* External IRQ may be injected while virtual-NMI blocking is set.
      * Only STI-shadow and MOV-SS-shadow must delay delivery. Requiring
      * interruptibility==0 froze PIT after park: nanosleep never woke. */
-    if (vm_machine_profile_active(VM_PROFILE_WINDOWS) &&
-        !windows_platform_irq_allowed(vec))
+    if (windows &&
+        !windows_platform_irq_allowed(vec)) {
+        static u32 win_irq_tpr_blocks;
+        win_irq_tpr_blocks++;
+        if (win_irq_tpr_blocks <= 64 ||
+            (win_irq_tpr_blocks & 0xFFFF) == 0) {
+            log_hex64("[WINT] irq blocked tpr vec=", vec);
+            log_hex64("[WINT] tpr blocked accept=",
+                      windows_platform_irq_accept_count());
+            log_hex64("[WINT] tpr blocked eoi=",
+                      windows_platform_eoi_count());
+        }
         return;
+    }
     if ((rflags & 0x200) && !(intr_st & (GUEST_INTR_STI | GUEST_INTR_MOVSS))) {
+        u32 inj_isr6 = 0, inj_acc = 0;
+        if (windows) {
+            struct vm_vcpu *iv = vm_vcpu_active();
+            u32 iid = iv ? iv->apic_id : 0;
+            inj_isr6 = windows_platform_isr_word(iid, 6);
+            inj_acc = windows_platform_irq_accept_count();
+        }
         if (vm_machine_profile_active(VM_PROFILE_WINDOWS))
             windows_platform_irq_accepted(vec);
         vmx_vmcs_write(VMCS_VM_ENTRY_INTERRUPT_INFO,
                        VM_ENTRY_INTR_INFO_VALID |
                        (VM_ENTRY_INTR_TYPE_HW_IRQ << 8) | vec);
-        g_pending_head = (g_pending_head + 1) % IRQ_PENDING_MAX;
+        if (windows) {
+            g_wininj.armed = 1;
+            g_wininj.sample = ((vec == 0xD1 || vec == 0x2F) &&
+                               (inj_acc & 0xFFF) == 0);
+            g_wininj.vec = vec;
+            g_wininj.tsc = rdtsc_local();
+            g_wininj.rip = vmx_vmcs_read(VMCS_GUEST_RIP);
+            g_wininj.rflags = rflags;
+            g_wininj.isr6 = inj_isr6;
+            g_wininj.accept = inj_acc;
+            g_wininj.eoi = windows_platform_eoi_count();
+            if (g_wininj.sample) {
+                log_hex64("[WININJ] vec=", vec);
+                log_hex64("[WININJ] accept=", inj_acc);
+                log_hex64("[WININJ] eoi=", g_wininj.eoi);
+                log_hex64("[WININJ] isr6 before=", inj_isr6);
+                log_hex64("[WININJ] rip=", g_wininj.rip);
+                log_hex64("[WININJ] rflags=", rflags);
+                log_hex64("[WININJ] entry=",
+                          vmx_vmcs_read(VMCS_VM_ENTRY_INTERRUPT_INFO));
+            }
+        }
+        if (windows_irr < 0)
+            g_pending_head = (g_pending_head + 1) % IRQ_PENDING_MAX;
         if (cpu & CPU_BASED_INTR_WINDOW_EXITING) {
             vmx_vmcs_write(VMCS_CPU_BASED_VM_EXEC_CONTROL,
                            cpu & ~CPU_BASED_INTR_WINDOW_EXITING);
@@ -616,6 +735,36 @@ static int handle_io(u64 qualification, u64 rip, u64 instr_len, int *out_resume)
             log_hex64("[WIN] io rax=", g_guest_regs.rax);
             log_hex64("[WIN] io rdx=", g_guest_regs.rdx);
         }
+        if (port == 0x70 || port == 0x71) {
+            static u64 rtc_pages[2];
+            static u32 rtc_page_count;
+            u64 code_page = rip & ~0xFFFULL;
+            u32 seen = 0;
+            for (u32 i = 0; i < rtc_page_count; i++)
+                if (rtc_pages[i] == code_page) seen = 1;
+            if (!seen && rtc_page_count < 2) {
+                rtc_pages[rtc_page_count++] = code_page;
+                u8 code[32];
+                u64 cr3 = vmx_vmcs_read(VMCS_GUEST_CR3);
+                log_hex64("[WIN] rtc code rip=", rip);
+                if (guest_fetch_at_cr3(rip - 16, code, sizeof(code), cr3) == 0) {
+                    for (u32 b = 0; b < 32; b += 8) {
+                        u64 word = 0;
+                        for (u32 i = 0; i < 8; i++)
+                            word |= (u64)code[b + i] << (i * 8);
+                        log_hex64("[WIN] rtc code=", word);
+                    }
+                }
+                u64 rsp = vmx_vmcs_read(VMCS_GUEST_RSP);
+                u8 raw[8];
+                if (guest_fetch_at_cr3(rsp, raw, sizeof(raw), cr3) == 0) {
+                    u64 ret = 0;
+                    for (u32 i = 0; i < 8; i++)
+                        ret |= (u64)raw[i] << (i * 8);
+                    log_hex64("[WIN] rtc ret=", ret);
+                }
+            }
+        }
         if (rip == last_rip) same++;
         else { last_rip = rip; same = 0; }
         if (same == 64 && stuck_logs < 8) {
@@ -713,6 +862,24 @@ static int handle_io(u64 qualification, u64 rip, u64 instr_len, int *out_resume)
     }
 
     if (terminate) {
+        int reset = 0;
+        if (vm_machine_profile_active(VM_PROFILE_WINDOWS)) {
+            log_hex64("[WIN] guest power request port=", port);
+            log_hex64("[WIN] guest power request value=", value);
+            log_hex64("[WIN] guest power request rip=", rip);
+            windows_platform_log_power_reset(value);
+            reset = windows_platform_reset_requested();
+            /* 0xCF9/0x92 复位：真机只是芯片组+CPU 复位，DRAM/磁盘/NVRAM
+             * 都保留。把 BSP VMCS 重编到 OVMF 复位向量后继续跑 guest，
+             * 而不是结束会话。复位失败才回退到 terminate。 */
+            if (reset && windows_guest_reset_cpu() == 0) {
+                log_info("[WIN] guest reset -> OVMF reset vector");
+                *out_resume = 1;
+                return 0;
+            }
+            if (reset)
+                log_warn("[WINPWR] guest reset failed; terminating");
+        }
         *out_resume = 0;
         return 0;
     }
@@ -747,6 +914,13 @@ static int handle_cpuid(u64 rip, u64 instr_len, int *out_resume) {
     u32 c = (u32)g_guest_regs.rcx;
     u32 oa, ob, oc, od;
     cpuid_host(a, c, &oa, &ob, &oc, &od);
+
+    /* Hypervisor leaves: host is KVM, so passthrough would expose
+     * "KVMKVMKVM" here. Windows HAL then takes its Hyper-V init path
+     * (hvintel.c) and bugchecks 0x5C on a non-Hyper-V platform. */
+    if (a >= 0x40000000u && a < 0x50000000u) {
+        oa = 0; ob = 0; oc = 0; od = 0;
+    }
 
     if (a == 1) {
         oc &= ~(1u << 5);   /* VMX */
@@ -864,6 +1038,7 @@ static void pit_tick_update(void) {
 }
 
 static u64 g_preemption_quantum = 0;
+static u64 g_windows_preemption_quantum = 0;
 #define VMX_PREEMPTION_INTERVAL_MS 10ULL
 /* ~80ms of guest time, then return to DSK so blit/Esc can run without
  * requiring the exec daemon to HLT (HLT freezes virtio completions). */
@@ -886,7 +1061,9 @@ void vmx_linux_prepare_entry(void) {
 }
 
 u64 vmx_preemption_quantum(void) {
-    if (g_preemption_quantum) return g_preemption_quantum;
+    int windows = vm_machine_profile_active(VM_PROFILE_WINDOWS);
+    u64 cached = windows ? g_windows_preemption_quantum : g_preemption_quantum;
+    if (cached) return cached;
     /* IA32_VMX_MISC[4:0] is the VMX-preemption-timer rate.  The timer
      * decrements once per 2^rate TSC ticks; IA32_VMX_BASIC[55:48] is not
      * this rate (it contains unrelated VMX-basic capabilities). */
@@ -894,14 +1071,16 @@ u64 vmx_preemption_quantum(void) {
     u64 rate = misc & 0x1F;
     u64 tpm = serial_tsc_per_ms();
     if (tpm == 0) tpm = 2000000;
-    g_preemption_quantum =
-        (tpm * VMX_PREEMPTION_INTERVAL_MS) >> rate;
-    if (g_preemption_quantum == 0) g_preemption_quantum = 1;
+    u64 interval_ms = vm_machine_profile_active(VM_PROFILE_WINDOWS) ? 1ULL :
+                      VMX_PREEMPTION_INTERVAL_MS;
+    u64 quantum = (tpm * interval_ms) >> rate;
+    if (quantum == 0) quantum = 1;
+    if (windows) g_windows_preemption_quantum = quantum;
+    else g_preemption_quantum = quantum;
     log_hex64("[VMX] preemption timer rate=", rate);
-    log_hex64("[VMX] preemption timer interval_ms=",
-              VMX_PREEMPTION_INTERVAL_MS);
-    log_hex64("[VMX] preemption timer quantum=", g_preemption_quantum);
-    return g_preemption_quantum;
+    log_hex64("[VMX] preemption timer interval_ms=", interval_ms);
+    log_hex64("[VMX] preemption timer quantum=", quantum);
+    return quantum;
 }
 
 int vmx_preemption_timer_supported(void) {
@@ -929,12 +1108,52 @@ static void write_cr2_local(u64 v) {
 }
 
 static void vmexit_before_resume(void) {
-    if (vm_machine_profile_active(VM_PROFILE_WINDOWS)) {
-        if (g_pf_need_cr2) {
-            write_cr2_local(g_pf_cr2);
-            g_pf_need_cr2 = 0;
+    /* W2 注入确认：紧接注入后的第一个 exit 时比较 EOI 计数。
+     * D1 处理程序只有微秒级；若 guest 已执行 >500us 而 EOI 未推进，
+     * 说明事件很可能根本没送达（phantom injection），或 guest 的 ISR
+     * 没有执行 EOI。正常送达的情况也按采样率打印一行 eoi_delta 作为对照。 */
+    if (g_wininj.armed) {
+        u32 eoi_now = windows_platform_eoi_count();
+        u64 dt = rdtsc_local() - g_wininj.tsc;
+        u64 tsc_ms = serial_tsc_per_ms();
+        u32 delta = eoi_now - g_wininj.eoi;
+        int slow = tsc_ms && dt > tsc_ms / 2;
+        struct vm_vcpu *mv = vm_vcpu_active();
+        u32 mid = mv ? mv->apic_id : 0;
+        if (g_wininj.sample) {
+            log_hex64("[WININJ] next exit reason=",
+                      vmx_vmcs_read(VMCS_EXIT_REASON) & 0xFFFF);
+            log_hex64("[WININJ] next eoi_delta=", delta);
+            log_hex64("[WININJ] next dt_us=", tsc_ms ? dt * 1000ULL / tsc_ms : dt);
+            log_hex64("[WININJ] next isr6=", windows_platform_isr_word(mid, 6));
+            log_hex64("[WININJ] next entry=",
+                      vmx_vmcs_read(VMCS_VM_ENTRY_INTERRUPT_INFO));
+            log_hex64("[WININJ] next rip=", vmx_vmcs_read(VMCS_GUEST_RIP));
         }
-        vmx_vmcs_write(VMCS_GUEST_PREEMPTION_TIMER, vmx_preemption_quantum());
+        if (delta == 0 && slow && g_wininj_miss_logs < 64) {
+            g_wininj_miss_logs++;
+            log_hex64("[WININJ] miss vec=", g_wininj.vec);
+            log_hex64("[WININJ] miss accept=", g_wininj.accept);
+            log_hex64("[WININJ] miss dt_us=", tsc_ms ? dt * 1000ULL / tsc_ms : dt);
+            log_hex64("[WININJ] miss inject rip=", g_wininj.rip);
+            log_hex64("[WININJ] miss inject rflags=", g_wininj.rflags);
+            log_hex64("[WININJ] miss isr6 then=", g_wininj.isr6);
+            log_hex64("[WININJ] miss isr6 now=",
+                      windows_platform_isr_word(mid, 6));
+            log_hex64("[WININJ] miss entry now=",
+                      vmx_vmcs_read(VMCS_VM_ENTRY_INTERRUPT_INFO));
+            log_hex64("[WININJ] miss vcpu=", mid);
+        }
+        g_wininj.armed = 0;
+    }
+    if (vm_machine_profile_active(VM_PROFILE_WINDOWS)) {
+        struct vm_vcpu *cr2_vcpu = vm_vcpu_active();
+        if (cr2_vcpu)
+            write_cr2_local(cr2_vcpu->guest_cr2);
+        g_pf_need_cr2 = 0;
+        if (vmx_vmcs_read(VMCS_GUEST_PREEMPTION_TIMER) == 0)
+            vmx_vmcs_write(VMCS_GUEST_PREEMPTION_TIMER,
+                           vmx_preemption_quantum());
         windows_platform_tick();
         if (windows_platform_irq_armed())
             maybe_inject_irq();
@@ -1287,20 +1506,26 @@ static int guest_fetch(u64 gva, u8 *buf, u64 len) {
  *   is_write_out : 输出 1=写 MMIO，0=读 MMIO
  *   width_out    : 输出访问宽度（字节）
  *   reg_field_out: 输出目标/源 GPR 在 g_guest_regs 中的索引（0-15）
+ *   imm_out      : 立即数源（C6/C7）时输出立即数值，可为 0
+ *   imm_flag_out : 输出 1=数据来自立即数，0=来自 GPR，可为 0
  * 返回指令总长度（用于回退时推进 RIP），失败返回 0。 */
 static u64 decode_mmio_insn(u64 rip_gpa, int *is_write_out, int *width_out,
-                            int *reg_field_out) {
+                            int *reg_field_out, u64 *imm_out,
+                            int *imm_flag_out) {
     u8 insn[16];
     if (guest_fetch(rip_gpa, insn, sizeof(insn)) != 0) return 0;
+    if (imm_out) *imm_out = 0;
+    if (imm_flag_out) *imm_flag_out = 0;
 
     u64 off = 0;
-    int rex_w = 0, rex_r = 0;
+    int rex_w = 0, rex_r = 0, p66 = 0;
 
     /* 跳过前缀 + REX */
     for (;;) {
         u8 b = insn[off];
         if (b == 0x66 || b == 0x67 || b == 0xF0 || b == 0xF2 || b == 0xF3 ||
             (b >= 0x2E && b <= 0x3E && (b==0x2E||b==0x36||b==0x3E||b==0x26||b==0x64||b==0x65))) {
+            if (b == 0x66) p66 = 1;
             off++;
             continue;
         }
@@ -1333,14 +1558,14 @@ static u64 decode_mmio_insn(u64 rip_gpa, int *is_write_out, int *width_out,
     /* mov r, m（读 MMIO）: 8A(8位) / 8B(全宽) */
     if (op == 0x8A || op == 0x8B) {
         *is_write_out = 0;
-        *width_out = (op == 0x8A) ? 1 : (rex_w ? 8 : 4);
+        *width_out = (op == 0x8A) ? 1 : (p66 ? 2 : (rex_w ? 8 : 4));
         *reg_field_out = reg;
         return n;
     }
     /* mov m, r（写 MMIO）: 88(8位) / 89(全宽) */
     if (op == 0x88 || op == 0x89) {
         *is_write_out = 1;
-        *width_out = (op == 0x88) ? 1 : (rex_w ? 8 : 4);
+        *width_out = (op == 0x88) ? 1 : (p66 ? 2 : (rex_w ? 8 : 4));
         *reg_field_out = reg;
         return n;
     }
@@ -1350,6 +1575,28 @@ static u64 decode_mmio_insn(u64 rip_gpa, int *is_write_out, int *width_out,
         *width_out = (insn[off+1] == 0xB6) ? 1 : 2;
         *reg_field_out = reg;
         return n;
+    }
+    /* mov r/m, imm（写 MMIO）: C6(8位) / C7(16位或32位，REX.W 符号扩展 imm32) */
+    if (op == 0xC6 || op == 0xC7) {
+        *is_write_out = 1;
+        *reg_field_out = 0;
+        if (op == 0xC6) {
+            *width_out = 1;
+            if (imm_out) *imm_out = insn[n];
+            if (imm_flag_out) *imm_flag_out = 1;
+            return n + 1;
+        }
+        {
+            u32 raw = (u32)insn[n] | ((u32)insn[n + 1] << 8) |
+                      ((u32)insn[n + 2] << 16) | ((u32)insn[n + 3] << 24);
+            *width_out = p66 ? 2 : (rex_w ? 8 : 4);
+            if (imm_out)
+                *imm_out = (rex_w && (raw & 0x80000000u))
+                               ? ((u64)raw | 0xFFFFFFFF00000000ULL)
+                               : (u64)raw;
+            if (imm_flag_out) *imm_flag_out = 1;
+        }
+        return n + (p66 ? 2 : 4);
     }
     return 0;
 }
@@ -1544,8 +1791,10 @@ static int cet_emulate_shstk_insn(u64 rip, u64 *ilen_hint) {
 
 /* 处理 virtio-mmio 设备 GPA 的访问：路由到设备模拟。返回 1=已处理（resume）。 */
 static int handle_virtio_mmio_access(u64 gpa, u64 rip, int *out_resume) {
-    int is_write, width, reg;
-    u64 insn_len = decode_mmio_insn(rip, &is_write, &width, &reg);
+    int is_write, width, reg, has_imm;
+    u64 imm;
+    u64 insn_len = decode_mmio_insn(rip, &is_write, &width, &reg, &imm,
+                                    &has_imm);
     if (insn_len == 0) {
         log_error("[VMEXIT] virtio-mmio: cannot decode access insn");
         log_hex64("[VMEXIT] rip=", rip);
@@ -1556,8 +1805,8 @@ static int handle_virtio_mmio_access(u64 gpa, u64 rip, int *out_resume) {
 
     u64 value = 0;
     if (is_write) {
-        /* 从 guest GPR 取写入数据（按宽度截断） */
-        u64 raw = *gpr_ptr(reg);
+        /* 立即数源（C6/C7）直接取 imm，否则从 guest GPR 取 */
+        u64 raw = has_imm ? imm : *gpr_ptr(reg);
         if (width == 1) value = raw & 0xFF;
         else if (width == 2) value = raw & 0xFFFF;
         else if (width == 4) value = raw & 0xFFFFFFFFULL;
@@ -1580,16 +1829,30 @@ static int handle_virtio_mmio_access(u64 gpa, u64 rip, int *out_resume) {
 }
 
 static int handle_windows_mmio_access(u64 gpa, u64 rip, int *out_resume) {
-    int is_write, width, reg;
-    u64 insn_len = decode_mmio_insn(rip, &is_write, &width, &reg);
+    int is_write, width, reg, has_imm;
+    u64 imm;
+    u64 insn_len = decode_mmio_insn(rip, &is_write, &width, &reg, &imm,
+                                    &has_imm);
     if (insn_len == 0) {
+        log_hex64("[WIN] mmio decode fail gpa=", gpa);
+        log_hex64("[WIN] mmio decode fail rip=", rip);
+        {
+            u8 raw[8];
+            if (guest_fetch(rip, raw, sizeof(raw)) == 0) {
+                u64 w = 0;
+                for (u32 i = 0; i < 8; i++) w |= (u64)raw[i] << (i * 8);
+                log_hex64("[WIN] mmio decode fail insn=", w);
+            } else {
+                log_error("[WIN] mmio decode fail: insn fetch failed");
+            }
+        }
         panic_full("WIN-E18 CANNOT DECODE PLATFORM MMIO",
                    "instruction decode failed for Windows platform MMIO", 0);
         *out_resume = 0;
         return -1;
     }
     if (is_write) {
-        u64 raw = *gpr_ptr(reg);
+        u64 raw = has_imm ? imm : *gpr_ptr(reg);
         u64 value = width == 1 ? raw & 0xFF :
                     width == 2 ? raw & 0xFFFF :
                     width == 4 ? raw & 0xFFFFFFFFULL : raw;
@@ -1633,8 +1896,34 @@ static int handle_ept_violation(u64 qualification, u64 rip, int *out_resume) {
      * already wrote (PTE then points at a zero hole). Upgrade flags. */
     u64 page = gpa & ~(EPT_PAGE_SIZE - 1);
     u64 existing = ept_gpa_to_hpa(page);
+    /* Windows 下 EPT violation 频率诊断：前 32 次全量打印，之后每 8192 次
+     * 打一条，用于确认是否存在同一 GPA 反复 fault（映射未生效/未刷新）的
+     * 风暴，以及 fault 的访问类型。 */
+    static u64 ept_seen;
+    static u64 ept_next;
+    if (vm_machine_profile_active(VM_PROFILE_WINDOWS)) {
+        ept_seen++;
+        if (ept_seen <= 32 || ept_seen >= ept_next) {
+            if (ept_seen > 32)
+                ept_next = ept_seen + 8192;
+            log_hex64("[WINEPT] seq=", ept_seen);
+            log_hex64("[WINEPT] rip=", rip);
+            log_hex64("[WINEPT] gpa=", gpa);
+            log_hex64("[WINEPT] qual=", qualification);
+            log_hex64("[WINEPT] hpa_before=", existing);
+        }
+    }
     if (existing) {
         static u32 reuse_logs;
+        if (vm_machine_profile_active(VM_PROFILE_WINDOWS)) {
+            static u32 suspicious_logs;
+            if (suspicious_logs < 16) {
+                suspicious_logs++;
+                log_hex64("[WIN] ept perm qualification=", qualification);
+                log_hex64("[WIN] ept perm rip=", rip);
+                log_hex64("[WIN] ept perm gpa=", gpa);
+            }
+        }
         if (ept_map_range(page, existing, EPT_PAGE_SIZE, EPT_RWX) != 0) {
             log_error("[VMEXIT] EPT upgrade existing page failed");
             log_hex64("[VMEXIT] gpa=", gpa);
@@ -1658,6 +1947,14 @@ static int handle_ept_violation(u64 qualification, u64 rip, int *out_resume) {
         panic_full("VMX-E14 EPT VIOLATION GUEST RAM MAP FAILED", "demand mapping a guest ram page on ept violation failed", 0);
         return -1;
     }
+    /* 新写入的 EPT 叶子项必须让 EPT TLB / paging-structure cache 失效，
+     * 否则硬件可能继续使用缓存的“不存在”结果，导致同一 GPA 反复
+     * EPT violation（guest 表现为卡死，宿主侧表现为 vCPU 高频 exit）。 */
+    ept_flush_ept();
+    if (vm_machine_profile_active(VM_PROFILE_WINDOWS) && ept_seen <= 32) {
+        log_hex64("[WINEPT] mapped gpa=", page);
+        log_hex64("[WINEPT] hpa_after=", ept_gpa_to_hpa(page));
+    }
     *out_resume = 1;
     return 0;
 }
@@ -1665,21 +1962,21 @@ static int handle_ept_violation(u64 qualification, u64 rip, int *out_resume) {
 static void log_guest_page_walk(u64 linear) {
     u64 cr3 = guest_current_cr3();
     u64 cr4 = vmx_vmcs_read(VMCS_GUEST_CR4);
-    int shifts[5] = { 48, 39, 30, 21, 12 };
-    int first = (cr4 & (1ULL << 12)) ? 0 : 1;  /* CR4.LA57 */
+    int shifts[4] = { 39, 30, 21, 12 };
     u64 table_gpa = cr3 & 0x000FFFFFFFFFF000ULL;
     u64 hhdm = g_hhdm_request.response ?
                g_hhdm_request.response->offset : 0;
 
     log_hex64("[VMEXIT] walk cr4=", cr4);
-    for (int level = first; level < 5; level++) {
+    log_hex64("[VMEXIT] walk linear=", linear);
+    for (int level = 0; level < 4; level++) {
         u64 table_hpa = ept_gpa_to_hpa(table_gpa);
+        u64 index = (linear >> shifts[level]) & 0x1FF;
         log_hex64("[VMEXIT] walk table_gpa=", table_gpa);
         log_hex64("[VMEXIT] walk table_hpa=", table_hpa);
         if (!table_hpa || !hhdm) break;
 
         u64 *table = (u64 *)(hhdm + table_hpa);
-        u64 index = (linear >> shifts[level]) & 0x1FF;
         u64 entry = table[index];
         log_hex64("[VMEXIT] walk index=", index);
         log_hex64("[VMEXIT] walk entry=", entry);
@@ -1810,6 +2107,30 @@ static int handle_cr_access(u64 qualification, u64 rip, u64 instr_len,
 static int handle_exception(u64 qualification, u64 rip, int *out_resume) {
     static u32 g_exc_logs;
     static u32 g_user_exc_logs;
+    static u32 stuck_obs;
+    static u64 stuck_last_rip;
+    static u64 stuck_repeat;
+    if (rip == stuck_last_rip) {
+        stuck_repeat++;
+        if ((stuck_repeat & 0xFFFF) == 0 && stuck_obs < 12) {
+            stuck_obs++;
+            u64 info = vmx_vmcs_read(VMCS_EXIT_INTR_INFO);
+            log_hex64("[WINLOOP] n=", stuck_obs);
+            log_hex64("[WINLOOP] rip=", rip);
+            log_hex64("[WINLOOP] qual=", qualification);
+            log_hex64("[WINLOOP] info=", info);
+            log_hex64("[WINLOOP] errcode=",
+                      vmx_vmcs_read(VMCS_EXIT_INTR_ERROR_CODE));
+            log_hex64("[WINLOOP] rax=", g_guest_regs.rax);
+            log_hex64("[WINLOOP] rcx=", g_guest_regs.rcx);
+            log_hex64("[WINLOOP] rsp=",
+                      vmx_vmcs_read(VMCS_GUEST_RSP));
+            log_hex64("[WINLOOP] count=", stuck_repeat);
+        }
+    } else {
+        stuck_last_rip = rip;
+        stuck_repeat = 0;
+    }
     u64 intr_info = vmx_vmcs_read(VMCS_EXIT_INTR_INFO);
     int verbose = g_exc_logs < 8;
     int user_rip = guest_is_user_rip(rip);
@@ -1826,6 +2147,7 @@ static int handle_exception(u64 qualification, u64 rip, int *out_resume) {
         log_hex64("[VMEXIT] exception rip=", rip);
         log_hex64("[VMEXIT] exception cr3=", vmx_vmcs_read(VMCS_GUEST_CR3));
         log_hex64("[VMEXIT] exception rsp=", vmx_vmcs_read(VMCS_GUEST_RSP));
+        log_hex64("[VMEXIT] exception rax=", g_guest_regs.rax);
         log_hex64("[VMEXIT] exception rbx=", g_guest_regs.rbx);
         log_hex64("[VMEXIT] exception rsi=", g_guest_regs.rsi);
         log_hex64("[VMEXIT] exception rdi=", g_guest_regs.rdi);
@@ -1842,7 +2164,51 @@ static int handle_exception(u64 qualification, u64 rip, int *out_resume) {
             }
         }
         if ((intr_info & 0xFF) == 14) {
+            /* On #PF, exit qualification is the faulting linear address;
+             * GUEST_LINEAR_ADDR can be stale for nested fault delivery. */
             log_guest_page_walk(qualification);
+            {
+                u8 gate[16];
+                u64 idt = vmx_vmcs_read(VMCS_GUEST_IDTR_BASE);
+                u64 cr3 = vmx_vmcs_read(VMCS_GUEST_CR3);
+                log_hex64("[WPF] idt=", idt);
+                log_hex64("[WPF] vecinfo=", vmx_vmcs_read(0x4408));
+                log_hex64("[WPF] vecerr=", vmx_vmcs_read(0x440A));
+                log_hex64("[WPF] intrst=",
+                          vmx_vmcs_read(VMCS_GUEST_INTERRUPTIBILITY));
+                if (guest_fetch_at_cr3(idt + 14 * 16, gate, sizeof(gate),
+                                       cr3) == 0) {
+                    u64 lo = 0, hi = 0, handler;
+                    for (int i = 0; i < 8; i++)
+                        lo |= (u64)gate[i] << (i * 8);
+                    for (int i = 0; i < 8; i++)
+                        hi |= (u64)gate[8 + i] << (i * 8);
+                    handler = (gate[0] | ((u64)gate[1] << 8)) |
+                              ((u64)gate[6] << 16) |
+                              ((u64)gate[7] << 24) |
+                              ((u64)gate[8] << 32) |
+                              ((u64)gate[9] << 40) |
+                              ((u64)gate[10] << 48) |
+                              ((u64)gate[11] << 56);
+                    log_hex64("[WPF] gate lo=", lo);
+                    log_hex64("[WPF] gate hi=", hi);
+                    log_hex64("[WPF] handler=", handler);
+                    {
+                        u64 frsp = vmx_vmcs_read(VMCS_GUEST_RSP);
+                        for (u32 s = 0; s < 10; s++) {
+                            u8 sb[8];
+                            u64 word = 0;
+                            if (guest_fetch_at_cr3(frsp + s * 8, sb, 8,
+                                                   cr3) != 0) break;
+                            for (int b = 0; b < 8; b++)
+                                word |= (u64)sb[b] << (b * 8);
+                            log_hex64("[WPF] stk=", word);
+                        }
+                    }
+                } else {
+                    log_info("[WPF] idt gate read failed");
+                }
+            }
         }
     }
     if (vm_machine_profile_active(VM_PROFILE_LINUX) &&
@@ -1971,11 +2337,120 @@ static int handle_exception(u64 qualification, u64 rip, int *out_resume) {
     if (vm_machine_profile_active(VM_PROFILE_WINDOWS)) {
         struct vm_vcpu *exc_vcpu = vm_vcpu_active();
         static u32 exc_logs;
+        static u32 vec_seen[32];
+        u32 exc_vec = (u32)(intr_info & 0xFF);
+        if (exc_vec < 32 && vec_seen[exc_vec] < 4) {
+            vec_seen[exc_vec]++;
+            log_hex64("[WIN] first-exc vec=", exc_vec);
+            log_hex64("[WIN] first-exc rip=", rip);
+            log_hex64("[WIN] first-exc err=",
+                      (intr_info & (1ULL << 11)) ?
+                      vmx_vmcs_read(VMCS_EXIT_INTR_ERROR_CODE) : 0);
+            log_hex64("[WIN] first-exc qual=", qualification);
+            log_hex64("[WIN] first-exc rsp=",
+                      vmx_vmcs_read(VMCS_GUEST_RSP));
+            log_hex64("[WIN] first-exc rax=", g_guest_regs.rax);
+            log_hex64("[WIN] first-exc rbx=", g_guest_regs.rbx);
+            log_hex64("[WIN] first-exc rsi=", g_guest_regs.rsi);
+            log_hex64("[WIN] first-exc rdi=", g_guest_regs.rdi);
+            log_hex64("[WIN] first-exc rbp=", g_guest_regs.rbp);
+            log_hex64("[WIN] first-exc r10=", g_guest_regs.r10);
+            log_hex64("[WIN] first-exc r12=", g_guest_regs.r12);
+            log_hex64("[WIN] first-exc r13=", g_guest_regs.r13);
+            log_hex64("[WIN] first-exc r14=", g_guest_regs.r14);
+            log_hex64("[WIN] first-exc gs=",
+                      vmx_vmcs_read(VMCS_GUEST_GS_BASE));
+            log_hex64("[WIN] first-exc fs=",
+                      vmx_vmcs_read(VMCS_GUEST_FS_BASE));
+            {
+                u32 n = 96;
+                u32 base = g_exq_idx > n ? g_exq_idx - n : 0;
+                u32 cnt = g_exq_idx - base;
+                log_hex64("[EXQ] cnt=", cnt);
+                for (u32 qi = 0; qi < cnt; qi++) {
+                    u32 idx = (base + qi) & 1023u;
+                    log_hex64("[EXQ] r=", g_exq_rip[idx]);
+                    log_hex64("[EXQ] n=", g_exq_rsn[idx]);
+                }
+            }
+            {
+                u32 n = 64;
+                u32 base = g_invpg_idx > n ? g_invpg_idx - n : 0;
+                u32 cnt = g_invpg_idx - base;
+                log_hex64("[INVQ] total=", (u64)g_invpg_idx);
+                log_hex64("[INVQ] cnt=", cnt);
+                for (u32 qi = 0; qi < cnt; qi++) {
+                    u32 idx = (base + qi) & 255u;
+                    log_hex64("[INVQ] a=", g_invpg_q[idx]);
+                }
+            }
+            if (exc_vec == 14 && rip >= 0xFFFF800000000000ULL) {
+                u8 cb[16];
+                u64 cr3 = vmx_vmcs_read(VMCS_GUEST_CR3);
+                u64 ctx = g_guest_regs.r13;
+                log_hex64("[WIN] unwound ctx=", ctx);
+                if (guest_fetch_at_cr3(ctx + 0x90, cb, 16, cr3) == 0) {
+                    u64 rv = 0, sp = 0;
+                    for (int b = 0; b < 8; b++)
+                        rv |= (u64)cb[b] << (b * 8);
+                    for (int b = 0; b < 8; b++)
+                        sp |= (u64)cb[8 + b] << (b * 8);
+                    log_hex64("[WIN] ctx rbx=", rv);
+                    log_hex64("[WIN] ctx rsp=", sp);
+                }
+                if (guest_fetch_at_cr3(ctx + 0xF8, cb, 8, cr3) == 0) {
+                    u64 ip = 0;
+                    for (int b = 0; b < 8; b++)
+                        ip |= (u64)cb[b] << (b * 8);
+                    log_hex64("[WIN] ctx rip=", ip);
+                }
+                for (u32 off = 0; off < 0x500; off += 8) {
+                    u8 raw[8];
+                    u64 val = 0;
+                    if (guest_fetch_at_cr3(ctx + off, raw, 8, cr3) != 0)
+                        break;
+                    for (int b = 0; b < 8; b++)
+                        val |= (u64)raw[b] << (b * 8);
+                    if (off < 0x120 || (off >= 0x180 && off < 0x200)) {
+                        log_hex64("[WIN] ctx off=", off);
+                        log_hex64("[WIN] ctx q=", val);
+                    }
+                }
+            }
+        }
         if (exc_logs < 8) {
             exc_logs++;
             log_hex64("[WIN] exc vcpu=", exc_vcpu ? exc_vcpu->id : 0);
             log_hex64("[WIN] exc vec=", intr_info & 0xFF);
             log_hex64("[WIN] exc rip=", rip);
+            if ((intr_info & 0xFF) == 6) {
+                u64 exc_cr3 = vmx_vmcs_read(VMCS_GUEST_CR3);
+                u64 exc_rsp = vmx_vmcs_read(VMCS_GUEST_RSP);
+                u64 exc_gpa = guest_walk_cr3_at(rip, exc_cr3, 0);
+                u8 code[16];
+                log_hex64("[WIN] ud cr3=", exc_cr3);
+                log_hex64("[WIN] ud rsp=", exc_rsp);
+                log_hex64("[WIN] ud gpa=", exc_gpa);
+                log_hex64("[WIN] ud cs=", vmx_vmcs_read(VMCS_GUEST_CS_SELECTOR));
+                log_hex64("[WIN] ud ss=", vmx_vmcs_read(VMCS_GUEST_SS_SELECTOR));
+                if (guest_fetch_at_cr3(rip, code, sizeof(code), exc_cr3) == 0) {
+                    for (u32 b = 0; b < 16; b += 8) {
+                        u64 word = 0;
+                        for (u32 i = 0; i < 8; i++)
+                            word |= (u64)code[b + i] << (i * 8);
+                        log_hex64("[WIN] ud code=", word);
+                    }
+                }
+                for (u32 s = 0; s < 24; s++) {
+                    u8 raw[8];
+                    u64 word = 0;
+                    if (guest_fetch_at_cr3(exc_rsp + s * 8, raw, 8,
+                                           exc_cr3) != 0) break;
+                    for (u32 b = 0; b < 8; b++)
+                        word |= (u64)raw[b] << (b * 8);
+                    log_hex64("[WIN] ud stk=", word);
+                }
+            }
             if ((intr_info & 0xFF) == 13) {
                 u64 rsp = vmx_vmcs_read(VMCS_GUEST_RSP);
                 u64 hhdm = g_hhdm_request.response ?
@@ -2120,7 +2595,21 @@ static int handle_exception(u64 qualification, u64 rip, int *out_resume) {
         if ((intr_info & 0xFF) == 14) {
             u64 cr2 = read_cr2_local();
             u64 gla = vmx_vmcs_read(VMCS_GUEST_LINEAR_ADDR);
-            g_pf_cr2 = cr2 ? cr2 : gla;
+            /* Intel SDM: for #PF exits the qualification is the faulting
+             * linear address, including a legitimate zero address.  Do not
+             * substitute CR2/GLA when it is zero: both may retain an older
+             * fault and would send KiPageFault to the wrong address. */
+            g_pf_cr2 = qualification;
+            {
+                struct vm_vcpu *pf_vcpu = vm_vcpu_active();
+                if (pf_vcpu)
+                    pf_vcpu->guest_cr2 = qualification;
+            }
+            if (g_exc_logs < 8) {
+                log_hex64("[WIN] pf cr2 old=", cr2);
+                log_hex64("[WIN] pf cr2 new=", g_pf_cr2);
+                log_hex64("[WIN] pf gla=", gla);
+            }
             g_pf_need_cr2 = 1;
         }
         if (intr_info & (1ULL << 11)) {
@@ -2128,6 +2617,12 @@ static int handle_exception(u64 qualification, u64 rip, int *out_resume) {
                            vmx_vmcs_read(VMCS_EXIT_INTR_ERROR_CODE));
         }
         vmx_vmcs_write(VMCS_VM_ENTRY_INTERRUPT_INFO, intr_info);
+        if ((intr_info & 0xFF) == 14 && g_exc_logs < 8) {
+            log_hex64("[WPF] entry info=",
+                      vmx_vmcs_read(VMCS_VM_ENTRY_INTERRUPT_INFO));
+            log_hex64("[WPF] entry err=",
+                      vmx_vmcs_read(VMCS_VM_ENTRY_EXCEPTION_ERROR));
+        }
         *out_resume = 1;
         return 0;
     }
@@ -2154,17 +2649,69 @@ int vmexit_dispatch(void) {
     u64 qualification = vmx_vmcs_read(VMCS_EXIT_QUALIFICATION);
     u64 rip = vmx_vmcs_read(VMCS_GUEST_RIP);
     u64 instr_len = vmx_vmcs_read(VMCS_INSTRUCTION_LENGTH);
+    {
+        u32 qi = g_exq_idx & 1023u;
+        g_exq_rip[qi] = rip;
+        g_exq_rsn[qi] = (u16)reason;
+        g_exq_idx++;
+    }
+    struct vm_vcpu *cr2_vcpu = vm_vcpu_active();
+    if (cr2_vcpu && vm_machine_profile_active(VM_PROFILE_WINDOWS))
+        cr2_vcpu->guest_cr2 = read_cr2_local();
     int resume = 0;
     int skip_pre_resume = 0;
+    struct vm_vcpu *exit_origin = vm_vcpu_active();
+    if (exit_origin) {
+        exit_origin->last_guest_rip = rip;
+        exit_origin->last_guest_rsp = vmx_vmcs_read(VMCS_GUEST_RSP);
+        exit_origin->last_guest_cr3 = vmx_vmcs_read(VMCS_GUEST_CR3);
+    }
 
     if (vm_machine_profile_active(VM_PROFILE_LINUX))
         linux_cet_restore_host();
 
     g_vmexit_count++;
     INSTR_STAT_INC(vmexit_total);
+    /* W2 temporary: the KeBugCheckEx entry probe self-disables after one
+     * hit and restores the original byte. */
+    if (vm_machine_profile_active(VM_PROFILE_WINDOWS) &&
+        windows_platform_bugcheck_probe(rip)) {
+        vmx_vmcs_write(VMCS_VM_ENTRY_INTERRUPT_INFO, 0);
+        resume = 1;
+        goto dispatch_done;
+    }
+    if (vm_machine_profile_active(VM_PROFILE_WINDOWS) &&
+        windows_platform_phase_probe(rip)) {
+        vmx_vmcs_write(VMCS_VM_ENTRY_INTERRUPT_INFO, 0);
+        resume = 1;
+        goto dispatch_done;
+    }
+    if (vm_machine_profile_active(VM_PROFILE_WINDOWS) &&
+        windows_platform_ipi_probe(rip)) {
+        vmx_vmcs_write(VMCS_VM_ENTRY_INTERRUPT_INFO, 0);
+        resume = 1;
+        goto dispatch_done;
+    }
+    if (vm_machine_profile_active(VM_PROFILE_WINDOWS))
+        windows_platform_tsc_probe(rip);
+    if (vm_machine_profile_active(VM_PROFILE_WINDOWS))
+        windows_platform_fw_probe(rip);
+    if (vm_machine_profile_active(VM_PROFILE_WINDOWS))
+        windows_platform_fwloop_probe(rip);
     if (vm_machine_profile_active(VM_PROFILE_WINDOWS)) {
         static u64 win_exits;
+        static u64 win_seen_cr3;
+        static u32 win_cr3_logs;
         win_exits++;
+        {
+            u64 now_cr3 = vmx_vmcs_read(VMCS_GUEST_CR3);
+            if (now_cr3 != win_seen_cr3 && win_cr3_logs < 96) {
+                win_cr3_logs++;
+                win_seen_cr3 = now_cr3;
+                log_hex64("[WIN] cr3 change=", now_cr3);
+                log_hex64("[WIN] cr3 rip=", rip);
+            }
+        }
         /* 单步只在 guest 进入"非 OVMF、非桥接自身"的高地址代码后才挂。
          * 实测：bootmgfw 首选基址 0x10000000 并未使用；锚点后的 exit 只看到
          * OVMF(0x3E..0x3F) 与 0x1400001xxx（桥接自身的串口轮询）。 */
@@ -2222,6 +2769,8 @@ int vmexit_dispatch(void) {
             log_hex64("[WIN] exit n=", win_exits);
             log_hex64("[WIN] exit reason=", reason);
             log_hex64("[WIN] exit rip=", rip);
+            log_hex64("[WIN] exit cr3=", vmx_vmcs_read(VMCS_GUEST_CR3));
+            log_hex64("[WIN] exit rsp=", vmx_vmcs_read(VMCS_GUEST_RSP));
             if (reason == 0x1E) {
                 struct vm_vcpu *io_vcpu = vm_vcpu_active();
                 log_hex64("[WIN] exit port=", qualification >> 16);
@@ -2403,6 +2952,11 @@ int vmexit_dispatch(void) {
         break;
     case EXIT_INVLPG:
         /* Guest TLB invalidate. EPT owns the real translation; skip. */
+        {
+            u32 qi = g_invpg_idx & 255u;
+            g_invpg_q[qi] = g_guest_regs.rdi;
+            g_invpg_idx++;
+        }
         vmx_vmcs_write(VMCS_GUEST_RIP, rip + instr_len);
         resume = 1;
         break;
@@ -2471,6 +3025,22 @@ int vmexit_dispatch(void) {
             maybe_inject_irq();
             resume = 1;
         }
+        break;
+    case EXIT_PAUSE:
+        if (vm_machine_profile_active(VM_PROFILE_WINDOWS) &&
+            !g_win_trace_armed_mtf) {
+            static u32 pause_yield_count;
+            /* Let the hardware filter short PAUSE sequences. Once a genuine
+             * wait triggers PLE, give the other vCPU a chance to advance the
+             * shared TSC-synchronization slot instead of burning the whole
+             * preemption quantum in one guest. */
+            if ((pause_yield_count++ & 3u) == 0 &&
+                windows_vcpu_yield() < 0) {
+                resume = 0;
+                break;
+            }
+        }
+        resume = 1;
         break;
     case EXIT_VMX_PREEMPTION_TIMER:
         INSTR_STAT_INC(preempt_timer);
@@ -2575,6 +3145,21 @@ int vmexit_dispatch(void) {
             resume = 1;
             break;
         }
+        if (vm_machine_profile_active(VM_PROFILE_WINDOWS)) {
+            u64 switched = (g_guest_regs.rax & 0xFFFFFFFFULL) |
+                           (g_guest_regs.rdx << 32);
+            if (windows_platform_switch_msr((u32)msr, &switched,
+                                            reason == EXIT_WRMSR)) {
+                if (reason == EXIT_RDMSR) {
+                    g_guest_regs.rax = switched & 0xFFFFFFFFULL;
+                    g_guest_regs.rdx = switched >> 32;
+                }
+                vmx_vmcs_write(VMCS_GUEST_RIP,
+                               rip + (instr_len ? instr_len : 2));
+                resume = 1;
+                break;
+            }
+        }
         if (msr == 0xC0000080ULL) { /* IA32_EFER */
             if (vm_machine_profile_active(VM_PROFILE_WINDOWS)) {
                 static u32 efer_logs;
@@ -2619,8 +3204,84 @@ int vmexit_dispatch(void) {
             resume = 1;
             break;
         }
+        if (vm_machine_profile_active(VM_PROFILE_WINDOWS) &&
+            msr == 0x40000111ULL) {
+            u64 val = (g_guest_regs.rax & 0xFFFFFFFFULL) |
+                      (g_guest_regs.rdx << 32);
+            static u32 hv111_logs;
+            if (hv111_logs < 12) {
+                hv111_logs++;
+                log_hex64("[WINT] hv111 wr=", val);
+                log_hex64("[WINT] hv111 rip=", rip);
+                log_hex64("[WINT] hv111 tsc=", rdtsc_local());
+                log_hex64("[WINT] hv111 ilen=", instr_len);
+            }
+            if (reason == EXIT_WRMSR) {
+                u64 now = rdtsc_local();
+                u64 tpm = serial_tsc_per_ms();
+                if (tpm && val > now && val - now < tpm * 60000ULL)
+                    windows_platform_tsc_deadline_write(val);
+                else if (val == 0)
+                    windows_platform_tsc_deadline_write(0);
+            } else {
+                u64 val64 = windows_platform_tsc_deadline_read();
+                g_guest_regs.rax = val64 & 0xFFFFFFFFULL;
+                g_guest_regs.rdx = val64 >> 32;
+            }
+            vmx_vmcs_write(VMCS_GUEST_RIP, rip + (instr_len ? instr_len : 2));
+            resume = 1;
+            break;
+        }
+        if (vm_machine_profile_active(VM_PROFILE_WINDOWS) && msr == 0x6E0) {
+            /* IA32_TSC_DEADLINE：Win11 的 LAPIC 定时器主要走这条路径。 */
+            if (reason == EXIT_RDMSR) {
+                u64 val = windows_platform_tsc_deadline_read();
+                g_guest_regs.rax = val & 0xFFFFFFFFULL;
+                g_guest_regs.rdx = (val >> 32) & 0xFFFFFFFFULL;
+            } else {
+                windows_platform_tsc_deadline_write(
+                    (g_guest_regs.rax & 0xFFFFFFFFULL) |
+                    (g_guest_regs.rdx << 32));
+            }
+            vmx_vmcs_write(VMCS_GUEST_RIP, rip + (instr_len ? instr_len : 2));
+            resume = 1;
+            break;
+        }
+        if (vm_machine_profile_active(VM_PROFILE_WINDOWS) && msr == 0x10) {
+            u64 val = (g_guest_regs.rax & 0xFFFFFFFFULL) |
+                      (g_guest_regs.rdx << 32);
+            struct vm_vcpu *tsc_vcpu = vm_vcpu_active();
+            if (!tsc_vcpu) return -1;
+            if (reason == EXIT_RDMSR) {
+                u64 guest_tsc = rdtsc_local() +
+                                vmx_vmcs_read(VMCS_TSC_OFFSET);
+                g_guest_regs.rax = guest_tsc & 0xFFFFFFFFULL;
+                g_guest_regs.rdx = guest_tsc >> 32;
+            } else {
+                /* Windows uses IA32_TSC writes during HalpTscAdvSynchToTarget
+                 * to apply the measured cross-CPU compensation. Writing the
+                 * host MSR would affect every vCPU and the host itself; the
+                 * VMCS offset is per-vCPU and preserved across VMCS switches. */
+                u64 offset = val - rdtsc_local();
+                vmx_vmcs_write(VMCS_TSC_OFFSET, offset);
+                if (tsc_vcpu->id < WINDOWS_VCPU_COUNT) {
+                    static u32 tsc_write_logs[WINDOWS_VCPU_COUNT];
+                    if (tsc_write_logs[tsc_vcpu->id] < 12) {
+                        tsc_write_logs[tsc_vcpu->id]++;
+                        log_hex64("[WINT] tsc wr vcpu=", tsc_vcpu->id);
+                        log_hex64("[WINT] tsc wr val=", val);
+                        log_hex64("[WINT] tsc wr off=", offset);
+                    }
+                }
+            }
+            vmx_vmcs_write(VMCS_GUEST_RIP, rip + instr_len);
+            resume = 1;
+            break;
+        }
         /* FS/GS bases live in the VMCS. Ignoring WRMSR leaves TLS at 0. */
-        if (msr == 0xC0000100ULL || msr == 0xC0000101ULL || msr == 0xC0000102ULL) {
+        if (msr == 0xC0000100ULL || msr == 0xC0000101ULL ||
+            (msr == 0xC0000102ULL &&
+             !vm_machine_profile_active(VM_PROFILE_WINDOWS))) {
             static u64 guest_kernel_gs;
             if (reason == EXIT_RDMSR) {
                 u64 val = 0;
@@ -2744,7 +3405,14 @@ int vmexit_dispatch(void) {
                 msr == 0x6A0  ||     /* IA32_U_CET */
                 msr == 0x6A2  ||     /* IA32_S_CET */
                 msr == 0x6A4  || msr == 0x6A5 || msr == 0x6A6 ||
-                msr == 0x6A7  || msr == 0x6A8
+                msr == 0x6A7  || msr == 0x6A8 ||
+                msr == 0x277  ||     /* IA32_PKRS — Windows 内核初始化 PKU */
+                msr == 0x2ff  ||     /* IA32_XSS — bootmgfw 设置 XSS */
+                (msr >= 0x6A4 && msr <= 0x6A8) ||
+                msr == 0x8B   ||     /* IA32_BNDCFGS — 内核写零忽略 */
+                msr == 0x174  ||     /* IA32_PERF_CTL — 内核写零忽略 */
+                msr == 0x175  ||     /* IA32_PERF_GLOBAL_STATUS — 内核写零忽略 */
+                msr == 0x176         /* IA32_PERF_GLOBAL_CTRL — 内核写零忽略 */
             ) {
                 allowed = 1;
             }
@@ -2787,13 +3455,36 @@ int vmexit_dispatch(void) {
 
     (void)qualification;
 
+dispatch_done:
     /* resume 前例行工作：仅在继续跑 guest 时注入 IRQ / 轮询设备。
      * 不要在 HLT/timeslice 归还 host 时调用——那会在 host 栈上走 guest
      * virtio poll，已触发 CR2=3 的 host #PF。下次 linux_resume 入口再准备。 */
     if (resume && !skip_pre_resume) {
         INSTR_STAT_INC(pre_resume);
-        vmexit_before_resume();
+        if (vm_machine_profile_active(VM_PROFILE_WINDOWS)) {
+            struct vm_vcpu *exit_q = vm_vcpu_active();
+            /* VMX preemption timer counts guest execution, not time spent
+             * in the host handling repeated EPT/APIC exits.  A vCPU can
+             * therefore own the only VMCS for millions of exits while the
+             * other CPU makes no progress.  Guarantee a switch after a
+             * bounded number of exits as well.
+             *
+             * The timer/PAUSE handler may already have switched vm_vcpu
+             * during this dispatch.  Never yield again for the *new*
+             * current vCPU: its exit_count can independently be at the
+             * budget boundary, causing an immediate switch straight back
+             * before that vCPU ever resumes. */
+            if (exit_q == exit_origin && exit_q &&
+                ((exit_q->exit_count + 1) & 0xFFF) == 0 &&
+                windows_vcpu_yield() < 0) {
+                resume = 0;
+            }
+        }
+        if (resume)
+            vmexit_before_resume();
     }
+    if (resume)
+        windows_platform_msr_vmentry();
     return resume;
 }
 

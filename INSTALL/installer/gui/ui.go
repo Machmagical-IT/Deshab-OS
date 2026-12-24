@@ -60,12 +60,13 @@ type App struct {
 	srcs    []SrcFile
 	srcSel  int
 
-	disks      []Disk
-	diskSel    int
-	diskScan   int
-	diskWarn   string
-	confirmBuf string
-	confirmBad bool
+	disks        []Disk
+	diskSel      int
+	diskScan     int
+	diskWarn     string
+	targetLayout *TargetLayout
+	confirmBuf   string
+	confirmBad   bool
 
 	inst      InstallProgress
 	instSpeed int64
@@ -92,14 +93,6 @@ func NewApp(fb *FB, in *Input, cfg Config) *App {
 		dirty:   true,
 		now:     nowMS(),
 	}
-}
-
-// needBytes 是目标磁盘的最低容量：不能小于所选镜像文件。
-func (a *App) needBytes() int64 {
-	if a.srcSel >= 0 && a.srcSel < len(a.srcs) {
-		return a.srcs[a.srcSel].Size
-	}
-	return 0
 }
 
 // ---------- 基元 ----------

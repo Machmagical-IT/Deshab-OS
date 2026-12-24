@@ -105,6 +105,8 @@
           "class": "storage",
           "required": false,
           "depends": ["pci", "irq"],
+          "trusted": false,
+          "allowed_services": ["srv.input.kbd.push"],
           "provides": ["block"]
         },
         {
@@ -209,6 +211,8 @@
           "class": "input",
           "required": false,
           "depends": ["irq"],
+          "trusted": false,
+          "allowed_services": ["srv.input.usb.pump"],
           "provides": ["keyboard", "input.kbd"]
         },
         {
@@ -217,6 +221,8 @@
           "class": "misc",
           "required": false,
           "depends": ["fat32"],
+          "trusted": true,
+          "allowed_services": ["srv.*", "kern.*"],
           "provides": ["zts"]
         },
         {
@@ -225,6 +231,8 @@
           "class": "misc",
           "required": false,
           "depends": ["pci"],
+          "trusted": false,
+          "allowed_services": ["kern.config.get"],
           "provides": ["audio", "hda"]
         },
         {
@@ -249,6 +257,8 @@
           "class": "input",
           "required": true,
           "depends": [],
+          "trusted": false,
+          "allowed_services": [],
           "provides": ["input.mouse"]
         },
         {
@@ -257,6 +267,8 @@
           "class": "net",
           "required": false,
           "depends": [],
+          "trusted": false,
+          "allowed_services": [],
           "provides": ["net.lease"]
         },
         {
@@ -265,6 +277,19 @@
           "class": "misc",
           "required": false,
           "depends": [],
+          "trusted": false,
+          "allowed_services": [
+            "kern.config.get",
+            "kern.lxc.service",
+            "kern.guest.windows.exec",
+            "kern.pe.service",
+            "kern.probe.info",
+            "srv.input.kbd.poll",
+            "srv.input.mouse.poll",
+            "srv.acpi.poweroff",
+            "srv.acpi.reboot",
+            "srv.zts.*"
+          ],
           "provides": ["shell"]
         },
         {
@@ -273,6 +298,17 @@
           "class": "misc",
           "required": false,
           "depends": [],
+          "trusted": false,
+          "allowed_services": [
+            "kern.config.get",
+            "srv.fs.fat32.write_root_file",
+            "srv.fs.fat32.read_path",
+            "srv.fs.fat32.reload",
+            "srv.fs.ext4.remount",
+            "srv.input.kbd.poll",
+            "srv.input.mouse.poll",
+            "srv.security.audit"
+          ],
           "provides": ["firstinit", "user.config"]
         },
         {
@@ -281,6 +317,15 @@
           "class": "misc",
           "required": false,
           "depends": [],
+          "trusted": false,
+          "allowed_services": [
+            "kern.config.get",
+            "srv.fs.fat32.write_root_file",
+            "srv.fs.fat32.read_path",
+            "srv.input.kbd.poll",
+            "srv.input.mouse.poll",
+            "srv.security.audit"
+          ],
           "provides": ["login", "auth"]
         },
         {
@@ -289,6 +334,21 @@
           "class": "misc",
           "required": false,
           "depends": [],
+          "trusted": false,
+          "allowed_services": [
+            "kern.config.get",
+            "kern.lxc.service",
+            "kern.pe.service",
+            "kern.guest.*",
+            "srv.fs.fat32.volume_info",
+            "srv.fs.fat32.read_path",
+            "srv.fs.fat32.read_root_file",
+            "srv.fs.fat32.write_root_file",
+            "srv.input.kbd.poll",
+            "srv.input.mouse.poll",
+            "srv.acpi.poweroff",
+            "srv.acpi.reboot"
+          ],
           "provides": ["desktop"]
         },
         {
@@ -297,6 +357,18 @@
           "class": "misc",
           "required": false,
           "depends": [],
+          "trusted": false,
+          "allowed_services": [
+            "kern.config.get",
+            "kern.pe.service",
+            "srv.fs.fat32.volume_info",
+            "srv.fs.fat32.read_path",
+            "srv.fs.fat32.read_root_file",
+            "srv.fs.fat32.write_root_file",
+            "srv.input.kbd.poll",
+            "srv.acpi.poweroff",
+            "srv.acpi.reboot"
+          ],
           "provides": ["cmd"]
         },
         {
@@ -305,6 +377,25 @@
           "class": "misc",
           "required": false,
           "depends": [],
+          "trusted": false,
+          "allowed_services": [
+            "kern.config.get",
+            "kern.irq.unmask",
+            "kern.boot.dismiss",
+            "kern.guest.start",
+            "srv.fs.fat32.write_root_file",
+            "srv.fs.fat32.read_path",
+            "srv.security.audit",
+            "srv.firstinit.run",
+            "srv.netman.run",
+            "srv.shell.run",
+            "srv.shell.selftest",
+            "srv.login.run",
+            "srv.auth.result",
+            "srv.cmd.run",
+            "srv.desktop.run",
+            "srv.desktop.spawn"
+          ],
           "provides": ["session"]
         }
       ]

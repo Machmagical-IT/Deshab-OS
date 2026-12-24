@@ -15,6 +15,7 @@
 
 SHELL|终端|builtin:shell
 CMD|CMD|builtin:cmd
+WINDOWS|进入 Windows 桌面|builtin:windows
 EDITOR|编辑器|builtin:editor
 FILEMAN|文件管理|builtin:fileman
 CALC|计算器|builtin:calc

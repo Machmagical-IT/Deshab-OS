@@ -23,6 +23,7 @@
 #include <utsm/ipc_shm.h>
 #include <utsm/linux_compat.h>
 #include <utsm/linux_loader.h>
+#include <utsm/vm_machine.h>
 #include <utsm/log.h>
 #include <utsm/types.h>
 #include <ipc_proto.h>
@@ -236,11 +237,80 @@ static long hcall_console_read(u64 a0, u64 a1, u64 a2) {
  *   low 20 bits = staged byte count (pool capacity < 1MB → fits)
  *   RAX >> 20   = total file size (FAT32 root files ≤ 256KB → fits) */
 
-/* Read a NUL-terminated file name (max 63 chars) from guest memory. */
+/* Read the full fixed-size guest name buffer; vm_file_name_normalize_buffer
+ * rejects embedded NUL suffixes rather than silently truncating them. */
 static int hcall_read_name(u64 gpa, char out[64]) {
-    if (guest_read_buf(gpa, out, 64) != 0) return -1;
-    out[63] = '\0';
+    return guest_read_buf(gpa, out, 64);
+}
+
+/* 返回 1 允许继续，0 已拒绝/审计拒绝。AUDIT 仅对“未列名/写关闭”放行，
+ * 非法路径名任何模式都拒绝。 */
+static int hcall_file_authorize(u64 op, const char name[64]) {
+    struct vm_machine *vm = vm_machine_active();
+    struct vm_file_policy empty_policy;
+    if (!vm) {
+        for (u32 i = 0; i < sizeof(empty_policy); i++) ((u8 *)&empty_policy)[i] = 0;
+        empty_policy.enforce = 1;
+        vm = 0;
+    }
+    const struct vm_file_policy *policy = vm ? &vm->file_policy : &empty_policy;
+    char norm11[VM_FILE_NAME_11];
+    int reason = VM_FILE_REASON_OK;
+    int decision;
+    if (vm_file_name_normalize_buffer(name, 64, norm11) != 0) {
+        decision = VM_FILE_DECISION_DENY;
+        reason = VM_FILE_REASON_BAD_NAME;
+    } else {
+        decision = vm_file_policy_check_norm(policy, op, norm11, &reason);
+    }
+
+    if (decision == VM_FILE_DECISION_ALLOW) return 1;
+
+    log_error(decision == VM_FILE_DECISION_AUDIT ? "[GUEST-AUDIT] file policy would deny: "
+                                                 : "HCALL-E06 GUEST FILE DENIED: ");
+    if (vm) {
+        log_hex64("[HCALL] vm=", (u64)vm->id);
+        log_hex64("[HCALL] profile=", (u64)vm->profile);
+    } else {
+        log_info("[HCALL] profile=none");
+    }
+    log_hex64("[HCALL] op=", op);
+    log_hex64("[HCALL] reason=", (u64)reason);
+    log_info("[HCALL] name=");
+    char safe[13];
+    for (u32 i = 0; i < 13; i++) safe[i] = 0;
+    for (u32 i = 0; i < 12; i++) {
+        char c = name[i];
+        if (!c) break;
+        if (c < 0x20 || c > 0x7e) c = '?';
+        safe[i] = c;
+    }
+    log_info(safe);
+
+    if (decision == VM_FILE_DECISION_AUDIT) {
+        log_warn("[GUEST-AUDIT] file_policy=audit; allowing compatibility request");
+        return 1;
+    }
     return 0;
+}
+
+int hcall_file_policy_log_selftest(void) {
+    char name[64];
+    for (u32 i = 0; i < sizeof(name); i++) name[i] = 0;
+    name[0] = '.'; name[1] = '.'; name[2] = '/'; name[3] = 'F';
+    name[4] = 'U'; name[5] = 'C'; name[6] = 'K';
+    vm_machine_registry_init();
+    struct vm_machine *vm = vm_machine_create("file-policy-selftest",
+                                               VM_PROFILE_LINUX, 1);
+    if (!vm || vm_machine_activate(vm, 0) != 0) return -1;
+    vm->file_policy.enforce = 1;
+    vm->file_policy.allow_write = 0;
+    vm->file_policy.count = 0;
+    int allowed = hcall_file_authorize(UTSM_HCALL_FILE_READ, name);
+    vm_machine_release_cpu();
+    vm_machine_registry_init();
+    log_info("[HCALL] profile/log selftest done (denied expected)");
+    return allowed ? -2 : 0;
 }
 
 /* Map lxc_f32_* error codes to hypercall return codes. */
@@ -257,6 +327,7 @@ static long hcall_file_read(u64 a0, u64 a1, u64 a2) {
 
     char name[64];
     if (hcall_read_name(a0, name) != 0) return UTSM_HCALL_INVAL;
+    if (!hcall_file_authorize(UTSM_HCALL_FILE_READ, name)) return UTSM_HCALL_PERM;
 
     u8 *fdata = (u8 *)0;
     u32 fsize = 0;
@@ -292,6 +363,7 @@ static long hcall_file_write(u64 a0, u64 a1, u64 a2) {
 
     char name[64];
     if (hcall_read_name(a0, name) != 0) return UTSM_HCALL_INVAL;
+    if (!hcall_file_authorize(UTSM_HCALL_FILE_WRITE, name)) return UTSM_HCALL_PERM;
 
     const u8 *pool = (const u8 *)ipc_shm_payload_ptr(0);
     if (!pool && a2 > 0) return UTSM_HCALL_NOMEM;

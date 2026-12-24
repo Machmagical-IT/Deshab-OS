@@ -416,12 +416,13 @@ static long utsm_dev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
             return -EINVAL;
         if (!hf.user_buf)
             return -EINVAL;
-        memcpy(kname, hf.name, sizeof(kname));
-        kname[sizeof(kname) - 1] = '\0';
+        memset(kname, 0, sizeof(kname));
+        memcpy(kname, hf.name, sizeof(kname) - 1);
 
         ret = utsm_hcall_file_read(kname, hf.offset, hf.len);
         if (ret < 0) {
             if (ret == UTSM_HCALL_NOENT) return -ENOENT;
+            if (ret == UTSM_HCALL_PERM) return -EACCES;
             if (ret == UTSM_HCALL_INVAL) return -EINVAL;
             if (ret == UTSM_HCALL_NOMEM) return -ENOMEM;
             return -EIO;
@@ -454,8 +455,8 @@ static long utsm_dev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
             return -EINVAL;
         if (hf.len > 0 && !hf.user_buf)
             return -EINVAL;
-        memcpy(kname, hf.name, sizeof(kname));
-        kname[sizeof(kname) - 1] = '\0';
+        memset(kname, 0, sizeof(kname));
+        memcpy(kname, hf.name, sizeof(kname) - 1);
 
         if (hf.len > 0 &&
             copy_from_user(g_shm->payload_pool,
@@ -465,6 +466,7 @@ static long utsm_dev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 
         ret = utsm_hcall_file_write(kname, hf.len);
         if (ret < 0) {
+            if (ret == UTSM_HCALL_PERM) return -EACCES;
             if (ret == UTSM_HCALL_INVAL) return -EINVAL;
             if (ret == UTSM_HCALL_NOMEM) return -ENOMEM;
             return -EIO;

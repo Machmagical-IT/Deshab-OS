@@ -102,6 +102,8 @@ static u32 task_slot_of(const utsm_sched_tcb *t) {
     return (u32)(t - g_task_table);
 }
 
+static void task_release_process_once(u32 task_slot);
+
 /* ===================================================================
  *  冻结 ABI 实现（sched.h）
  * =================================================================== */
@@ -172,6 +174,10 @@ int utsm_sched_task_init(utsm_sched_tcb *task, u64 task_id,
     task->timeslice_ns = 0;
     task->wake_deadline_ns = 0;
     task->crypto_context = 0;
+    task->reserved[0] = 0; /* process capability reference not released */
+    task->reserved[1] = 0;
+    task->reserved[2] = 0;
+    task->reserved[3] = 0;
     task->runq_prev = UTSM_SCHED_INVALID_SLOT;
     task->runq_next = UTSM_SCHED_INVALID_SLOT;
     task->arch.rsp = 0;
@@ -515,8 +521,14 @@ int utsm_task_create(u32 process_slot, u32 priority, void (*entry)(void *), void
     u64 top = ((u64)stack + 4 * UTSM_PAGE_SIZE) & ~15ULL;
 
     utsm_sched_tcb *t = &g_task_table[slot];
-    int rc = utsm_sched_task_init(t, 0x1000ULL + slot, process_slot, priority, ~0ULL);
+    int rc = utsm_process_task_acquire(process_slot);
+    if (rc != UTSM_OK) {
+        utsm_spin_unlock_irqrestore(&g_sched_lock, flags);
+        return UTSM_SCHED_ERR_INVALID;
+    }
+    rc = utsm_sched_task_init(t, 0x1000ULL + slot, process_slot, priority, ~0ULL);
     if (rc != UTSM_SCHED_OK) {
+        utsm_process_task_release(process_slot);
         utsm_spin_unlock_irqrestore(&g_sched_lock, flags);
         return rc;
     }
@@ -552,6 +564,7 @@ int utsm_task_create(u32 process_slot, u32 priority, void (*entry)(void *), void
     rc = enqueue_locked(cpu, t);
     utsm_spin_unlock_irqrestore(&g_sched_lock, flags);
     if (rc != UTSM_SCHED_OK) {
+        task_release_process_once(slot);
         t->state = UTSM_SCHED_TASK_UNUSED;
         return rc;
     }
@@ -668,6 +681,7 @@ void utsm_sched_task_exit(void) {
     /* crypto erase：推进纪元使该进程旧密文全部失效 */
     utsm_crypto_context *cc = (utsm_crypto_context *)cur->crypto_context;
     if (cc) cc->crypto_epoch++;
+    task_release_process_once(cur_slot);
     drr_watchdog_unregister(cur_slot);   /* 防止看门狗对已退出任务误报 */
     cur->state = UTSM_SCHED_TASK_ZOMBIE;
 
@@ -704,6 +718,7 @@ int utsm_sched_task_kill(u32 task_slot) {
     if (t->state == UTSM_SCHED_TASK_RUNNING) return UTSM_SCHED_ERR_STATE;
     utsm_crypto_context *cc = (utsm_crypto_context *)t->crypto_context;
     if (cc) cc->crypto_epoch++;
+    task_release_process_once(task_slot);
     drr_watchdog_unregister(task_slot);
 
     u64 flags;
@@ -733,6 +748,7 @@ void utsm_sched_fault_task(u32 task_slot) {
 
     utsm_crypto_context *cc = (utsm_crypto_context *)t->crypto_context;
     if (cc) cc->crypto_epoch++;
+    task_release_process_once(task_slot);
     drr_watchdog_unregister(task_slot);
 
     u64 flags;
@@ -764,6 +780,23 @@ void utsm_sched_fault_task(u32 task_slot) {
 u32 utsm_sched_current_slot(void) {
     utsm_sched_run_queue *rq = this_rq();
     return rq ? rq->current_task_slot : UTSM_SCHED_INVALID_SLOT;
+}
+
+/* capability.c 只读当前 TCB 的 process_slot；不扫描进程/能力表。 */
+utsm_sched_tcb *utsm_sched_current_tcb_for_security(void) {
+    u32 slot = utsm_sched_current_slot();
+    if (slot == UTSM_SCHED_INVALID_SLOT || slot >= UTSM_SCHED_MAX_TASKS) return 0;
+    return &g_task_table[slot];
+}
+
+static void task_release_process_once(u32 task_slot) {
+    if (task_slot >= UTSM_SCHED_MAX_TASKS) return;
+    utsm_sched_tcb *t = &g_task_table[task_slot];
+    /* kill/fault/exit 可从不同 CPU 并发到达；只有第一个从 0→1 的调用
+     * 释放进程引用，避免 task_refs 提前归零并撤销同进程其他任务的句柄。 */
+    if (__atomic_exchange_n(&t->reserved[0], 1, __ATOMIC_ACQ_REL) == 0) {
+        utsm_process_task_release(t->process_slot);
+    }
 }
 
 /* ===================================================================

@@ -186,6 +186,11 @@ assign letter=$BootLetter
 
     # Capture the serviced tree so the Linux image packer can apply it directly
     # to the single NTFS partition while preserving WIM metadata and hardlinks.
+    $buttonDir = Join-Path $ApplyDir 'Program Files\Deshab'
+    $publicDesktop = Join-Path $ApplyDir 'Users\Public\Desktop'
+    New-Item -ItemType Directory -Force -Path $buttonDir,$publicDesktop | Out-Null
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'guest\ReturnToDeshab.ps1') -Destination $buttonDir -Force
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'guest\ReturnToDeshab.cmd') -Destination (Join-Path $publicDesktop 'Return to Deshab.cmd') -Force
     Invoke-Native 'dism.exe' @('/English', '/Capture-Image', "/ImageFile:$OutputWim", "/CaptureDir:$ApplyDir", '/Name:Deshab Windows Guest', '/Compress:max', '/CheckIntegrity')
 
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $IsoPath).Hash

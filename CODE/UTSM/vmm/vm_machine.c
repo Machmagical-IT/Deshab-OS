@@ -3,6 +3,7 @@
 #include <utsm/log.h>
 #include <utsm/smp.h>
 #include <utsm/vmx.h>
+#include "../kernel/ini_parser.h"
 #include <ipc_proto.h>
 
 static struct vm_machine g_machines[VM_MACHINE_MAX];
@@ -11,6 +12,10 @@ static struct vm_machine *g_active_machine;
 static struct vm_vcpu *g_active_vcpu;
 static u32 g_machine_owner_cpu;
 static int g_machine_owner_set;
+static int g_file_enforce = 1;
+static int g_file_write;
+static u32 g_file_name_count;
+static char g_file_names[VM_FILE_MAX_NAMES][VM_FILE_NAME_11];
 static struct vmexit_guest_regs g_fallback_regs;
 static u64 g_fallback_u64;
 static int g_fallback_int;
@@ -209,6 +214,68 @@ int vm_machine_configure_files_profile(enum vm_profile profile, int enforce,
 
 #define VM_ST_REQUIRE(cond) do { if (!(cond)) return __LINE__; } while (0)
 
+static void vm_config_add_name(const char *name) {
+    if (!name || !name[0] || g_file_name_count >= VM_FILE_MAX_NAMES) return;
+    while (*name == ' ' || *name == '\t') name++;
+    u32 len = 0;
+    while (name[len] && name[len] != ' ' && name[len] != '\t') len++;
+    if (len == 0 || len >= 13) return;
+    char text[14];
+    for (u32 i = 0; i < len; i++) text[i] = name[i];
+    text[len] = 0;
+    char norm11[VM_FILE_NAME_11];
+    if (vm_file_name_normalize(text, norm11) != 0) {
+        log_error("[GUEST] ignoring invalid read_file policy entry");
+        return;
+    }
+    for (u32 i = 0; i < VM_FILE_NAME_11; i++)
+        g_file_names[g_file_name_count][i] = norm11[i];
+    g_file_name_count++;
+}
+
+void vm_file_policy_apply_config(const ini_config *cfg) {
+    g_file_enforce = ini_get_bool(cfg, "guest", "file_policy", 1);
+    /* file_policy 是字符串 enforce|audit；布尔解析对 "enforce" 返回默认值，
+     * 因此显式识别 audit。 */
+    const char *mode = ini_get(cfg, "guest", "file_policy");
+    if (mode) g_file_enforce = !(mode[0] == 'a' || mode[0] == 'A');
+    g_file_write = ini_get_bool(cfg, "guest", "file_write", 0);
+    g_file_name_count = 0;
+    zero_bytes(g_file_names, sizeof(g_file_names));
+
+    const char *list = ini_get(cfg, "guest", "read_files");
+    if (list) {
+        const char *p = list;
+        char item[14];
+        for (;;) {
+            u32 n = 0;
+            int too_long = 0;
+            while (*p && *p != ',') {
+                if (n + 1 < sizeof(item)) item[n++] = *p;
+                else too_long = 1;
+                p++;
+            }
+            if (!too_long && n > 0) {
+                item[n] = 0;
+                vm_config_add_name(item);
+            }
+            if (*p == ',') { p++; continue; }
+            break;
+        }
+    }
+    for (u32 i = 0; i < VM_FILE_MAX_NAMES; i++) {
+        char key[16];
+        key[0] = 'r'; key[1] = 'e'; key[2] = 'a'; key[3] = 'd';
+        key[4] = '_'; key[5] = 'f'; key[6] = 'i'; key[7] = 'l';
+        key[8] = 'e'; key[9] = (char)('1' + i); key[10] = 0;
+        const char *v = ini_get(cfg, "guest", key);
+        if (v && v[0]) vm_config_add_name(v);
+    }
+    log_hex64("[GUEST] file policy enforce=", (u64)g_file_enforce);
+    log_hex64("[GUEST] file write=", (u64)g_file_write);
+    log_hex64("[GUEST] read whitelist count=", (u64)g_file_name_count);
+}
+
 int vm_file_policy_selftest(void) {
     struct vm_file_policy p;
     zero_bytes(&p, sizeof(p));
@@ -309,6 +376,34 @@ int vm_file_policy_selftest(void) {
                   VM_FILE_DECISION_DENY);
     VM_ST_REQUIRE(reason == VM_FILE_REASON_BAD_POLICY);
 
+    /* 配置项直接规范化到 11 字节槽位；空洞必须紧凑，VM 创建时不再
+     * 按错误的 16/64 长度二次解析。保存并恢复真实启动配置。 */
+    u32 saved_count = g_file_name_count;
+    int saved_enforce = g_file_enforce;
+    int saved_write = g_file_write;
+    char saved_names[VM_FILE_MAX_NAMES][VM_FILE_NAME_11];
+    for (u32 i = 0; i < VM_FILE_MAX_NAMES; i++)
+        for (u32 j = 0; j < VM_FILE_NAME_11; j++)
+            saved_names[i][j] = g_file_names[i][j];
+    g_file_name_count = 0;
+    vm_config_add_name("READ.TXT");
+    vm_config_add_name("OTHER.DAT");
+    VM_ST_REQUIRE(g_file_name_count == 2);
+    p.count = 1;
+    p.enforce = 1;
+    p.allow_write = 0;
+    for (u32 j = 0; j < VM_FILE_NAME_11; j++)
+        p.names[0][j] = g_file_names[0][j];
+    VM_ST_REQUIRE(vm_file_policy_check_norm(&p, UTSM_HCALL_FILE_READ,
+                                            g_file_names[0], &reason) ==
+                  VM_FILE_DECISION_ALLOW);
+    for (u32 i = 0; i < VM_FILE_MAX_NAMES; i++)
+        for (u32 j = 0; j < VM_FILE_NAME_11; j++)
+            g_file_names[i][j] = saved_names[i][j];
+    g_file_name_count = saved_count;
+    g_file_enforce = saved_enforce;
+    g_file_write = saved_write;
+
     return 0;
 }
 
@@ -351,9 +446,14 @@ struct vm_machine *vm_machine_create(const char *name, enum vm_profile profile,
     machine->state = VM_MACHINE_CREATED;
     machine->vcpu_count = vcpu_count;
     /* 安全默认值：强制模式、只读、空白名单；主内核可随后显式配置。 */
-    machine->file_policy.enforce = 1;
-    machine->file_policy.allow_write = 0;
+    machine->file_policy.enforce = g_file_enforce;
+    machine->file_policy.allow_write = g_file_write;
     machine->file_policy.count = 0;
+    for (u32 i = 0; i < g_file_name_count; i++) {
+        for (u32 j = 0; j < VM_FILE_NAME_11; j++)
+            machine->file_policy.names[i][j] = g_file_names[i][j];
+        machine->file_policy.count++;
+    }
     for (u32 i = 0; i < vcpu_count; i++) {
         machine->vcpus[i].id = i;
         machine->vcpus[i].vpid = (u16)(1 + machine->id * VM_MACHINE_MAX_VCPUS + i);

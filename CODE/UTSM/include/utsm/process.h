@@ -22,6 +22,7 @@ typedef enum {
 /* ---- Capability Table（每进程） ---- */
 typedef struct {
     utsm_capability caps[UTSM_MAX_CAPABILITIES];
+    u64 handles[UTSM_MAX_CAPABILITIES]; /* 0 = 空槽；撤销不搬移，防旧句柄复活 */
     u32 count;
     u32 generation;  /* 表版本号 */
 } utsm_cap_table;
@@ -56,6 +57,10 @@ typedef struct utsm_process_context {
 
     /* DRR recovery generation */
     u64 drr_recovery_gen;
+
+    /* 任务引用：最后一个任务退出/kill 时撤销全部 capability。 */
+    u32 task_refs;
+    u32 reserved1;
 } utsm_process_context;
 
 /* ---- 进程表 ---- */
@@ -65,12 +70,22 @@ typedef struct utsm_process_context {
 void utsm_process_init(void);
 void utsm_process_create_test(utsm_process_context *process, u64 seed);
 utsm_process_context *utsm_process_alloc(void);
+utsm_process_context *utsm_process_alloc_kernel(u64 seed);
 void utsm_process_free(utsm_process_context *process);
 utsm_process_context *utsm_process_get(u32 slot);
 
-/* Capability 操作 */
-int utsm_process_grant_cap(utsm_process_context *process, utsm_capability cap);
-int utsm_process_revoke_cap(utsm_process_context *process, u32 cap_index);
+/* 内核内部锁；capability 验证需要与 revoke/free 互斥。 */
+u64 utsm_process_lock_irqsave(void);
+void utsm_process_unlock_irqrestore(u64 flags);
+
+/* 任务生命周期引用；返回 0 成功，负数表示槽位/状态非法。 */
+int utsm_process_task_acquire(u32 process_slot);
+int utsm_process_task_release(u32 process_slot);
+
+/* Capability 操作：grant 只接受表内模板并由内核重新签发。 */
+int utsm_process_grant_cap(utsm_process_context *process, utsm_capability cap, utsm_capability *out_cap);
+int utsm_process_revoke_cap(utsm_process_context *process, u64 handle);
+utsm_capability *utsm_process_find_cap(utsm_process_context *process, u64 handle);
 utsm_capability *utsm_process_get_cap(utsm_process_context *process, u32 cap_index);
 
 /* Crypto context 操作 */

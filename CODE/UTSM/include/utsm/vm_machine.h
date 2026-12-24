@@ -3,6 +3,7 @@
 
 #include <utsm/types.h>
 #include <utsm/ept.h>
+#include "../../kernel/ini_parser.h"
 
 #define VM_MACHINE_MAX       4
 #define VM_MACHINE_MAX_VCPUS 8
@@ -89,12 +90,22 @@ struct vm_vcpu {
     u64 xcr0;
     u8 xsave_area[4096] __attribute__((aligned(64)));
     u8 host_stack[VM_VCPU_HOST_STACK_SIZE] __attribute__((aligned(16)));
+    /* VMX MSR auto-load/store entries: {index,reserved,value}.
+     * guest area is both VM-entry load and VM-exit store; host area is
+     * loaded on every VM-exit so SYSCALL/SWAPGS MSRs never leak. */
+    u8 guest_msr_area[16 * 16] __attribute__((aligned(16)));
+    u8 host_msr_area[16 * 16] __attribute__((aligned(16)));
     u64 saved_host_rsp;
     u64 saved_return_rip;
     u64 last_exit_reason;
+    u64 last_guest_rip;
+    u64 last_guest_rsp;
+    u64 last_guest_cr3;
+    u64 guest_cr2;
     u64 exit_count;
     int terminated;
     int launch_pending;
+    int msr_guest_live;
 };
 
 struct vm_machine {
@@ -153,5 +164,10 @@ int vm_file_policy_check(const struct vm_file_policy *policy, u64 op,
 
 /* freestanding 纯策略自测，返回 0 = 全部通过，非 0 = 首个失败用例编号。 */
 int vm_file_policy_selftest(void);
+/* 启动早期用临时纯策略 VM 走一次真实拒绝日志（不启动 vCPU/EPT/VMCS）。 */
+int hcall_file_policy_log_selftest(void);
+
+/* 保存 FUCK [guest] 策略，在每台 VM 创建时应用。cfg 可为 NULL。 */
+void vm_file_policy_apply_config(const ini_config *cfg);
 
 #endif

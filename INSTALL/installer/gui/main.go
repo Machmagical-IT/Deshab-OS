@@ -32,6 +32,10 @@ func main() {
 	cfg := parseConfig()
 	logf("启动: console=%s", cfg.Console)
 
+	if cfg.Core == "text" {
+		os.Exit(runTextInstaller(cfg))
+	}
+
 	if cfg.Console == "serial" {
 		logf("串口控制台模式，转文本安装器")
 		os.Exit(3)

@@ -29,16 +29,15 @@ static void selftest_irq_restore(u64 flags) {
 int utsm_selftest_run(void) {
     log_info("[UTSM] selftest enter");
 
-    /* utsm_process_context is ~8KB (256 capabilities × 32 bytes).
-     * Allocate from arena instead of stack to avoid kernel stack overflow. */
-    utsm_process_context *process = (utsm_process_context *)kmem_alloc(sizeof(utsm_process_context));
-    if (!process) {
-        log_error("[UTSM] selftest: failed to allocate process context");
+    /* 使用 utsm_init 登记的内核保留进程槽；临时栈对象无法通过属主校验。 */
+    utsm_process_context *process = utsm_process_get(0);
+    if (!process || process->state != UTSM_PROC_ACTIVE) {
+        log_error("[UTSM] selftest: kernel process context missing");
         panic_full("TST-E01 SELFTEST CTX ALLOC FAILED",
-                   "utsm_selftest: process context allocation failed", 0);
-        return UTSM_ERR_NO_MEMORY;
+                   "utsm_selftest: kernel process slot 0 is not active", 0);
+        return UTSM_ERR_INVALID;
     }
-    utsm_process_create_test(process, 1);
+    utsm_cap_selftest_set_owner(0);
 
     utsm_capability cap;
     int status = utsm_create_segment(process, UTSM_PAGE_SIZE, UTSM_SEG_F_READ | UTSM_SEG_F_WRITE | UTSM_SEG_F_STRONG_RECOVERY, &cap);
@@ -89,6 +88,124 @@ int utsm_selftest_run(void) {
         return UTSM_ERR_INVALID;
     }
     log_info("[UTSM] selftest read ok");
+
+    /* ==== CAP-1: 句柄认证、属主、撤销、世代与边界负向测试 ==== */
+    {
+        utsm_process_context *other = utsm_process_alloc();
+        if (!other) {
+            panic_full("TST-E52 CAP OTHER PROCESS ALLOC FAILED",
+                       "utsm_selftest: second process slot unavailable", 0);
+            return UTSM_ERR_NO_MEMORY;
+        }
+        char negative_rb[64];
+        utsm_capability forged;
+
+#define CAP_EXPECT_FAIL(label, expr, expected) do {                         \
+        int cap_rc = (expr);                                                \
+        if (cap_rc != (expected)) {                                         \
+            log_error("[CAP] negative test failed: " label);                \
+            log_hex64("[CAP] rc=", (u64)(i64)cap_rc);                       \
+            panic_full("TST-E53 CAP NEGATIVE TEST FAILED", label, 0);      \
+            return UTSM_ERR_ACCESS;                                         \
+        }                                                                   \
+        log_info("[CAP] ok: " label);                                       \
+    } while (0)
+
+        forged = cap; forged.rights |= UTSM_RIGHT_DMA;
+        CAP_EXPECT_FAIL("rights escalation", utsm_read(forged, 128, negative_rb, 8), UTSM_ERR_ACCESS);
+        forged = cap; forged.owner_process_slot = other->process_slot;
+        CAP_EXPECT_FAIL("owner tamper", utsm_read(forged, 128, negative_rb, 8), UTSM_ERR_ACCESS);
+        forged = cap; forged.handle ^= 0x1000ULL;
+        CAP_EXPECT_FAIL("handle tamper", utsm_read(forged, 128, negative_rb, 8), UTSM_ERR_ACCESS);
+        forged = cap; forged.auth_tag ^= 1ULL;
+        CAP_EXPECT_FAIL("tag tamper", utsm_read(forged, 128, negative_rb, 8), UTSM_ERR_ACCESS);
+        forged = cap; forged.uuid_digest ^= 1ULL;
+        CAP_EXPECT_FAIL("uuid tamper", utsm_read(forged, 128, negative_rb, 8), UTSM_ERR_ACCESS);
+        forged = cap; forged.epoch ^= 1u;
+        CAP_EXPECT_FAIL("unsigned epoch", utsm_read(forged, 128, negative_rb, 8), UTSM_ERR_ACCESS);
+
+        utsm_cap_selftest_set_owner(other->process_slot);
+        CAP_EXPECT_FAIL("cross process stolen cap", utsm_read(cap, 128, negative_rb, 8), UTSM_ERR_ACCESS);
+        utsm_cap_selftest_set_owner(0xFFFFFFFEu);
+        CAP_EXPECT_FAIL("NO_PROCESS cannot use ordinary cap",
+                        utsm_read(cap, 128, negative_rb, 8), UTSM_ERR_ACCESS);
+        utsm_cap_selftest_set_owner(0);
+
+        CAP_EXPECT_FAIL("bounds", utsm_read(cap, desc->cipher_length, negative_rb, 8), UTSM_ERR_BOUNDS);
+        forged = cap; forged.generation++;
+        CAP_EXPECT_FAIL("unsigned generation", utsm_read(forged, 128, negative_rb, 8), UTSM_ERR_ACCESS);
+        desc->generation++; /* 模拟段销毁/重建，cap 与表项仍是旧世代 */
+        CAP_EXPECT_FAIL("stale generation", utsm_read(cap, 128, negative_rb, 8), UTSM_ERR_STALE_CAP);
+        desc->generation--;
+
+        utsm_capability revocation = cap;
+        if (utsm_process_revoke_cap(process, revocation.handle) != UTSM_OK) {
+            panic_full("TST-E54 CAP REVOKE FAILED", "kernel revoke returned error", 0);
+            return UTSM_ERR_INVALID;
+        }
+        CAP_EXPECT_FAIL("revoked replay", utsm_read(revocation, 128, negative_rb, 8), UTSM_ERR_ACCESS);
+
+        /* 后续 DRR 测试需要有效句柄：重新创建同尺寸独立段。 */
+        status = utsm_create_segment(process, UTSM_PAGE_SIZE,
+                                     UTSM_SEG_F_READ | UTSM_SEG_F_WRITE |
+                                     UTSM_SEG_F_STRONG_RECOVERY, &cap);
+        if (status != UTSM_OK) {
+            panic_full("TST-E55 CAP REISSUE SEGMENT FAILED",
+                       "could not create replacement capability segment", 0);
+            return status;
+        }
+        desc = utsm_get_segment(cap.segment_slot);
+        if (utsm_write(cap, 128, message, len) != UTSM_OK) {
+            panic_full("TST-E55 CAP REISSUE WRITE FAILED",
+                       "replacement segment write failed", 0);
+            return UTSM_ERR_INVALID;
+        }
+        /* 任务引用生命周期：最后一个任务退出才撤销；重复 release 必须
+         * 返回 STATE，且不得再次推进 epoch。 */
+        {
+            utsm_capability life_cap;
+            char life_rb[8];
+            if (utsm_process_task_acquire(other->process_slot) != UTSM_OK ||
+                utsm_process_task_acquire(other->process_slot) != UTSM_OK) {
+                panic_full("TST-E56 CAP TASK ACQUIRE FAILED", "two task refs", 0);
+                return UTSM_ERR_STATE;
+            }
+            if (utsm_create_segment(other, UTSM_PAGE_SIZE,
+                                    UTSM_SEG_F_READ | UTSM_SEG_F_WRITE,
+                                    &life_cap) != UTSM_OK) {
+                panic_full("TST-E56 CAP LIFE SEGMENT FAILED", "create segment", 0);
+                return UTSM_ERR_NO_MEMORY;
+            }
+            utsm_cap_selftest_set_owner(other->process_slot);
+            if (utsm_process_task_release(other->process_slot) != UTSM_OK ||
+                utsm_read(life_cap, 0, life_rb, sizeof(life_rb)) != UTSM_OK) {
+                panic_full("TST-E56 CAP EARLY REVOKE", "task ref remains", 0);
+                return UTSM_ERR_ACCESS;
+            }
+            u64 epoch_before = other->crypto_epoch;
+            if (utsm_process_task_release(other->process_slot) != UTSM_OK) {
+                panic_full("TST-E56 CAP LAST RELEASE FAILED", "last task ref", 0);
+                return UTSM_ERR_STATE;
+            }
+            CAP_EXPECT_FAIL("last task release revokes cap",
+                            utsm_read(life_cap, 0, life_rb, sizeof(life_rb)),
+                            UTSM_ERR_ACCESS);
+            CAP_EXPECT_FAIL("duplicate task release",
+                            utsm_process_task_release(other->process_slot),
+                            UTSM_ERR_STATE);
+            if (other->crypto_epoch != epoch_before + 1) {
+                panic_full("TST-E56 CAP EPOCH DOUBLE ADVANCE",
+                           "duplicate release changed epoch", 0);
+                return UTSM_ERR_STATE;
+            }
+            utsm_cap_selftest_set_owner(0);
+        }
+
+        utsm_process_free(other);
+        utsm_cap_selftest_clear_owner();
+        log_info("[CAP] forgery/cross-owner/revoke/generation/bounds/lifecycle tests ok");
+#undef CAP_EXPECT_FAIL
+    }
 
     /* ==== U5: chacha20 KAT（RFC 8439 §2.4.2 官方向量）====
      * 历史注：FUCK 注释曾提"并行会话 chacha20 KAT 间歇 FAIL"——该测试
@@ -145,6 +262,11 @@ int utsm_selftest_run(void) {
          *    返回 OK 并回传刷新后的 cap，重试 read 应成功且内容一致 */
         utsm_capability stale = cap;
         stale.epoch = (u32)desc->key_epoch + 1;
+        if (utsm_cap_selftest_sign(&stale) != UTSM_OK) {
+            panic_full("TST-E11 SLOW EPOCH RECOVER FAILED",
+                       "utsm_selftest: could not sign stale epoch fixture", 0);
+            return UTSM_ERR_ACCESS;
+        }
         utsm_capability refreshed = stale;
         status = utsm_slow_path(stale, UTSM_RIGHT_READ, 128, len,
                                 UTSM_ERR_EPOCH, &refreshed);

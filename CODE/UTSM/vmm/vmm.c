@@ -3,6 +3,7 @@
 #include <utsm/vmx.h>
 #include <utsm/ept.h>
 #include <utsm/vm_machine.h>
+#include <utsm/windows_guest.h>
 #include <utsm/log.h>
 #include <utsm/types.h>
 #include <utsm/dma.h>
@@ -195,7 +196,7 @@ static void vmcs_setup_host_state(void) {
         u64 low = tss_desc[0];
         u64 high = tss_desc[1];
         tr_base = (low >> 16) & 0xFFFFFF;          /* base[15:0] + base[23:16] */
-        tr_base |= ((low >> 32) & 0xFF) << 24;      /* base[31:24] */
+        tr_base |= ((low >> 56) & 0xFF) << 24;      /* base[31:24] */
         tr_base |= (high & 0xFFFFFFFF) << 32;       /* base[63:32] */
         vmx_vmcs_write(VMCS_HOST_TR_SELECTOR, tr_sel);
         vmx_vmcs_write(VMCS_HOST_TR_BASE, tr_base);
@@ -436,6 +437,8 @@ void vmm_set_active_profile(enum vm_profile profile) {
 int vmm_init(void) {
     log_info("[VMM] init begin");
 
+    /* 文件策略负向自测在 kernel/main.c 的策略初始化阶段执行，
+     * 即使 FUCK 关闭 VMM/无 VMX 也能获得启动证据。 */
     vm_machine_registry_init();
     g_legacy_machine = vm_machine_create("legacy", VM_PROFILE_SELFTEST, 1);
     if (!g_legacy_machine || vm_machine_activate(g_legacy_machine, 0) != 0) {
@@ -821,6 +824,9 @@ int vmm_self_test(void) {
 void vmm_vmexit_entry(void) {
     struct vm_vcpu *origin = vm_vcpu_active();
     u64 reason = vmx_vmcs_read(VMCS_EXIT_REASON) & 0xFFFF;
+    /* The CPU is still running with guest SYSCALL/SWAPGS MSRs.  Save them
+     * before any C code or a vCPU switch can touch per-CPU GS state. */
+    windows_platform_msr_vmexit();
     int resume = vmexit_dispatch();
     if (origin) {
         origin->last_exit_reason = reason;

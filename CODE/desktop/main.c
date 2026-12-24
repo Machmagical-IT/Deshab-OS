@@ -189,6 +189,8 @@ static void load_fuck_config(void) {
                     }
                 } else if (cfg_key(line, len, "motion_selftest=", &val, &vl)) {
                     g_motion_selftest = (vl > 0 && val[0] == '1');
+                } else if (cfg_key(line, len, "voxel3d=", &val, &vl)) {
+                    g_voxel3d_cfg = (vl > 0 && val[0] == '1');
                 }
             }
         }
@@ -611,6 +613,10 @@ static int desktop_run(void) {
     register_apps();
     setup_desktop_icons();
 
+    /* P2: 3D 房间桌面初始化（依赖 g_apps/g_sm_ids）。g_voxel3d_cfg=1 时开机进入。 */
+    voxel3d_init();
+    if (g_voxel3d_cfg) g_voxel3d_mode = 1;
+
     /* 工作区 0 */
     kstrcpy(g_ws[0].name, "WS-1", 16);
     g_ws[0].page = 1;
@@ -644,6 +650,12 @@ static int desktop_run(void) {
     desktop_reveal();
     g_booted = 1;
 
+    /* P2: 3D 模式首帧直接落到真实 fb，避免先闪一帧 Aqua 再切 */
+    if (g_voxel3d_mode) {
+        voxel3d_render();
+        flip_buffer();
+    }
+
     slog("desktop ready");
     desktop_launch_pending_native();
 
@@ -656,6 +668,12 @@ static int desktop_run(void) {
     while (!g_quit) {
         int need_redraw = 0;
         int moved = 0;
+
+        /* P2: 3D 房间桌面独占帧循环（含自身键鼠/移动/渲染/flip/sleep） */
+        if (g_voxel3d_mode) {
+            voxel3d_frame();
+            continue;
+        }
 
         /* Guest 进度横幅：100ms 采样，有变化才重绘 */
         if (guest_banner_tick()) need_redraw = 1;

@@ -1,0 +1,11 @@
+OMERATAPKG1
+id=unsigned
+name=Unsigned Demo
+version=1.0.0
+author=Omerata
+icon=3
+width=460
+height=320
+button=Say hello
+caps=ui
+body=This app was written in Omerata Dev and installed by AppInstaller.

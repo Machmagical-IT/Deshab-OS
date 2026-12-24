@@ -11,8 +11,9 @@
 #   - 不装网卡驱动，也不开内核网络栈（无联网路径）
 #   - 不用 9p/virtio-fs：Windows 版 QEMU 11.0.0 未启用 fsdev，
 #     -fsdev local 直接报 "fsdev support is disabled"
-#   - 镜像源：只读 virtio-blk 直通；目标盘：NVMe / SATA(AHCI) / USB / virtio
-#   - 无 DRM / 无显示服务；无任何文件系统支持（读写都走裸块设备）
+#   - 镜像源：只读 virtio-blk 直通，或 U 盘 FAT32/exFAT/ext4/NTFS 中的 *.img
+#   - 目标盘：NVMe / SATA(AHCI) / USB / virtio；源 U 盘整盘从目标列表排除
+#   - 无 DRM / 无显示服务；源文件系统只读，目标分区与文件复制由安装器完成
 #
 # 构建：make O=<out> installer_defconfig && make O=<out> -j$(nproc) bzImage
 #       （INSTALL/build_installer.sh 会把它复制到源码树 arch/x86/configs/）
@@ -68,6 +69,23 @@ CONFIG_VIRTIO_PCI=y
 CONFIG_VIRTIO_PCI_LEGACY=y
 CONFIG_VIRTIO_BLK=y
 
+# U 盘/文件化镜像源：只读挂载 FAT32/exFAT/ext4/NTFS；VFAT 兼用于启动分区。
+# loop 用于读取 *.img 内的分区表，GPT/MBR 均需识别。
+CONFIG_BLK_DEV_LOOP=y
+CONFIG_BLK_DEV_LOOP_MIN_COUNT=8
+CONFIG_MSDOS_PARTITION=y
+CONFIG_EFI_PARTITION=y
+CONFIG_FAT_FS=y
+CONFIG_VFAT_FS=y
+CONFIG_EXFAT_FS=y
+CONFIG_EXT4_FS=y
+CONFIG_NTFS3_FS=y
+CONFIG_UNICODE=y
+CONFIG_NLS_DEFAULT="utf8"
+CONFIG_NLS_CODEPAGE_437=y
+CONFIG_NLS_ISO8859_1=y
+CONFIG_NLS_UTF8=y
+
 # Console：VGA 文本 + EFI framebuffer + 串口
 CONFIG_SERIAL_8250=y
 CONFIG_SERIAL_8250_CONSOLE=y
@@ -108,9 +126,12 @@ CONFIG_INPUT_MISC=y
 CONFIG_USB_SUPPORT=y
 CONFIG_USB=y
 CONFIG_USB_XHCI_HCD=y
+CONFIG_USB_XHCI_PCI=y
 CONFIG_USB_EHCI_HCD=y
+CONFIG_USB_EHCI_PCI=y
 CONFIG_USB_UHCI_HCD=y
 CONFIG_USB_STORAGE=y
+CONFIG_USB_UAS=y
 
 # 目标盘：NVMe / SATA
 CONFIG_BLK_DEV=y

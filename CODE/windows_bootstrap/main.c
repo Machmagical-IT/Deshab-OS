@@ -52,6 +52,41 @@ static void serial_status(const char *label, EFI_STATUS status) {
     serial_hex(label, (u64)status);
 }
 
+static int bytes_equal(const u8 *a, const u8 *b, usize n) {
+    while (n--) if (*a++ != *b++) return 0;
+    return 1;
+}
+
+static int checksum_ok(const u8 *p, usize n) {
+    u8 sum = 0;
+    while (n--) sum += *p++;
+    return sum == 0;
+}
+
+static int rsdp_v2_ok(const u8 *p) {
+    return p && bytes_equal(p, (const u8 *)"RSD PTR ", 8) &&
+           p[15] >= 2 && p[20] == 36 && !p[21] && !p[22] && !p[23] &&
+           checksum_ok(p, 20) && checksum_ok(p, 36);
+}
+
+static EFI_STATUS prepare_acpi(EFI_SYSTEM_TABLE *st) {
+    for (usize i = 0; i < st->NumberOfTableEntries; ++i) {
+        EFI_CONFIGURATION_TABLE *entry = &st->ConfigurationTable[i];
+        if (bytes_equal((const u8 *)&entry->VendorGuid,
+                        (const u8 *)&EFI_ACPI_20_TABLE_GUID, sizeof(EFI_GUID)) &&
+            rsdp_v2_ok(entry->VendorTable)) {
+            serial_write("[WINBOOT] using firmware ACPI\n");
+            return EFI_SUCCESS;
+        }
+    }
+    const u8 *p = (const u8 *)ACPI_RSDP_GPA;
+    if (!rsdp_v2_ok(p) || !bytes_equal(p + 9, (const u8 *)"DESHAB", 6))
+        return EFI_NOT_FOUND;
+    serial_write("[WINBOOT] using Deshab ACPI\n");
+    return st->BootServices->InstallConfigurationTable(
+        (EFI_GUID *)&EFI_ACPI_20_TABLE_GUID, (void *)p);
+}
+
 static const EFI_GUID EFI_DEVICE_PATH_PROTOCOL_GUID =
     GUID_INIT(0x09576e91, 0x6d3f, 0x11d2, 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b);
 
@@ -189,8 +224,7 @@ static EFI_STATUS read_boot_manager(EFI_HANDLE image, EFI_SYSTEM_TABLE *st,
 
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st) {
     serial_write("[WINBOOT] Deshab ACPI bridge\n");
-    EFI_STATUS status = st->BootServices->InstallConfigurationTable(
-        (EFI_GUID *)&EFI_ACPI_20_TABLE_GUID, (void *)ACPI_RSDP_GPA);
+    EFI_STATUS status = prepare_acpi(st);
     if (status != EFI_SUCCESS) {
         serial_write("[WINBOOT] WIN-E25 ACPI install failed\n");
         return EFI_ABORTED;

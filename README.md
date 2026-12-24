@@ -2,11 +2,13 @@
 # 致力于打造极差的用户体验
 > 实验内核 · QEMU 可启动演示 · 非生产系统
 
+产品方向是面向极客开发者和网安防守人员的双 Guest 工作台：在 Deshab 编排任务，用 `dsl` 调 Linux 工具、用 `dsw` 对接 Windows Agent，需要 Windows GUI 时切换桌面。实现范围、镜像配方和发布门槛见[双 Guest 工作台设计](docs/RE/双Guest开发工作台.md)；目前 Windows 命令和桌面切换仍缺运行后端。
+
 Deshab-OS 是一个从零编写的独立 64 位操作系统，基于 x86_64 long mode，采用单地址空间 Ring0（SAS-R0）内核架构，配套封缄内存（UTSM）、专用恢复根（DRR）与可加载驱动模块系统（DKM）。
 
-当前已完成可启动的实验内核闭环：Limine 引导 → UTSM 首阶段内核 → DKM 驱动加载 → DSK 主内核 → 桌面/登录/向导。
+当前启动链：UEFI → 自研 `BOOTX64.EFI` → `utsm.elf` → 分阶段加载 DKM 驱动 → `session.drv` → 向导、登录、Shell 或桌面（依配置而定）。
 
-**进行中的大改造（万物互联 / D6-D7）**：正在把系统从"UTSM→DSK→app"层级结构改造成**没有主内核**的形态——一切（文件系统、向导、登录、桌面、shell）皆平等 DKM 内核模块，模块间只经**按名服务总线**（`kern.*` / `srv.*` 注册-消费）互联，DSK 将退役，调度器转常驻。设计定稿见 [万物互联与服务总线设计](docs/RE/万物互联与服务总线设计.md)，P0-P6 六阶段逐步落地（进度见 [TASKBOARD.md](docs/TASKBOARD.md)）。
+引导器直接加载 UTSM，保留 Limine 兼容的内核入口。原 DSK 已退出启动链；UTSM 通过按名服务总线调用 `srv.session.run`，由 `session.drv` 编排会话。桌面优先作为调度任务启动，无法创建任务时在当前上下文运行。见[内核交接代码](CODE/UTSM/kernel/main.c)、[会话模块](CODE/DKM/session/session.c)和[服务总线设计](docs/RE/万物互联与服务总线设计.md)。
 
 ## 项目特质
 
@@ -38,12 +40,12 @@ DKM-BUS     按名服务总线（kern.* / srv.* 双向注册-消费）——万�
 
 | 子系统 | 状态 |
 |--------|------|
-| 早期启动 / IRQ / DMA / DKM 14 驱动 | ✅ |
+| 早期启动 / IRQ / DMA / DKM 分阶段驱动加载 | ✅ |
 | UTSM 封缄（Fast/Slow Path + RFC 8439 KAT + @sealed 旋钮） | ✅ |
 | AHCI / e1000 / FAT32 写盘 | ✅ |
 | NVMe / virtio-net / FAT32 完整路径 | 🔶 |
 | PCQ 调度器 / DRR 恢复根 | ✅（BSP-only / 演示级） |
-| 万物互联改造（服务总线 / 应用 DKM 化 / DSK 退役） | 🔶 P0-P6 进行中，见 [设计文档](docs/RE/万物互联与服务总线设计.md) |
+| 会话编排 | `session.drv` 已接管 DSK 的启动职责，见[会话模块](CODE/DKM/session/session.c) |
 | 五期填补计划进度 | 一期二期全勾，见 [docs/TASKBOARD.md](docs/TASKBOARD.md) |
 
 ### 已知边界（Non-Goals）
@@ -74,16 +76,17 @@ DKM-BUS     按名服务总线（kern.* / srv.* 双向注册-消费）——万�
 
 ```powershell
 # Windows：LLVM Clang + ld.lld + Python/Pillow + QEMU + WSL(mkfs)
-.\build.bat          # 构建 utsm.elf + deshab.elf + 14 个 .drv + ISO/deshab.img
-.\build.bat -Variant dev      # 开发者模式（自动跑 shell 测试，调试全开）
+.\build.bat          # 默认构建 ISO/deshab-dev.img 和 ISO/deshab-release.img
+.\build.bat -Variant dev      # 只构建 dev 变体
 .\build.bat -Variant release  # 发布版（进桌面+登录）
 .\ISO\run_qemu.bat   # QEMU UEFI 启动验证（串口输出到 stdio）
 ```
 
 ```bash
-# Linux / macOS（F3 跨平台构建）
-make dev             # 等价 build.bat -Variant dev
+# Linux / WSL（打包需要 Linux 文件系统工具和 root 权限）
+make dev             # 编译、注入 dev 配置、生成驱动校验清单并打包
 make both            # dev + release
+make iso-release     # 只对已编译的 SYSTEM 重新注入配置、生成清单并打包
 ```
 
 ---

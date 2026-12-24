@@ -23,6 +23,10 @@ typedef struct dsm_driver_entry {
     u32 depend_count;
     char provides[DSM_MAX_PROVIDES][32];
     u32 provide_count;
+    char allowed_services[DKM_BUS_MAX_RULES][DKM_BUS_RULE_LEN];
+    const char *allowed_ptrs[DKM_BUS_MAX_RULES];
+    u32 allowed_count;
+    int trusted;
     struct limine_file *boot_module;
     int loaded;
     /* P0（万物互联）：终态标志——已加载/被 FUCK 关闭/模块缺失/加载失败，
@@ -40,6 +44,7 @@ typedef struct dsm_stage_entry {
 
 static dsm_stage_entry g_stages[DSM_MAX_STAGES];
 static u32 g_stage_count;
+static int g_manifest_selftest_no_panic;
 
 static int streq_static(const char *a, const char *b);
 
@@ -156,62 +161,221 @@ static void dsm_report_dependency_stall(const dsm_stage_entry *stage) {
 
 extern volatile struct limine_module_request g_module_request;
 
-static int dsm_skip_ws(const char **p) {
-    while (**p == ' ' || **p == '\t' || **p == '\n' || **p == '\r') { (*p)++; }
+static int g_manifest_parse_failed;
+
+typedef struct dsm_parser {
+    const char *p;
+    const char *end;
+} dsm_parser;
+
+static const char *g_manifest_error_sym;
+
+static void dsm_fail(void) {
+    g_manifest_parse_failed = 1;
+}
+
+static void dsm_skip_ws(dsm_parser *ps) {
+    while (ps->p < ps->end) {
+        char c = *ps->p;
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') break;
+        ps->p++;
+    }
+}
+
+static int dsm_expect(dsm_parser *ps, char c) {
+    dsm_skip_ws(ps);
+    if (ps->p >= ps->end || *ps->p == 0 || *ps->p != c) {
+        dsm_fail();
+        return -1;
+    }
+    ps->p++;
     return 0;
 }
 
-static int dsm_expect(const char **p, char c) {
-    dsm_skip_ws(p);
-    if (**p == c) { (*p)++; return 0; }
+static int dsm_read_string(dsm_parser *ps, char *out, u32 max_len) {
+    dsm_skip_ws(ps);
+    if (ps->p >= ps->end || *ps->p != '"' || max_len == 0) {
+        dsm_fail();
+        return -1;
+    }
+    ps->p++;
+    u32 i = 0;
+    while (ps->p < ps->end) {
+        char c = *ps->p++;
+        if (c == '"') {
+            out[i] = 0;
+            return 0;
+        }
+        /* manifest 不使用 JSON 转义；拒绝反斜杠/控制字符/内嵌 NUL，
+         * 也拒绝超长字段，绝不静默截断名称、路径或授权规则。 */
+        if (c == 0 || c == '\\' || (unsigned char)c < 0x20 || i + 1 >= max_len) {
+            dsm_fail();
+            return -1;
+        }
+        out[i++] = c;
+    }
+    dsm_fail();
     return -1;
 }
 
-static int dsm_read_string(const char **p, char *out, u32 max_len) {
-    dsm_skip_ws(p);
-    if (**p != '"') return -1;
-    (*p)++;
-    u32 i = 0;
-    while (**p && **p != '"' && i + 1 < max_len) {
-        out[i++] = **p;
-        (*p)++;
+#define DSM_MAX_JSON_DEPTH 32
+
+static int dsm_skip_value(dsm_parser *ps, u32 depth);
+
+static int dsm_skip_object(dsm_parser *ps, u32 depth) {
+    if (depth >= DSM_MAX_JSON_DEPTH) { dsm_fail(); return -1; }
+    if (dsm_expect(ps, '{') != 0) return -1;
+    dsm_skip_ws(ps);
+    if (ps->p < ps->end && *ps->p == '}') { ps->p++; return 0; }
+    for (;;) {
+        char key[32];
+        if (dsm_read_string(ps, key, sizeof(key)) != 0) return -1;
+        if (dsm_expect(ps, ':') != 0 || dsm_skip_value(ps, depth + 1) != 0) return -1;
+        dsm_skip_ws(ps);
+        if (ps->p < ps->end && *ps->p == ',') { ps->p++; continue; }
+        return dsm_expect(ps, '}');
     }
-    out[i] = 0;
-    if (**p != '"') return -1;
-    (*p)++;
+}
+
+static int dsm_skip_array(dsm_parser *ps, u32 depth) {
+    if (depth >= DSM_MAX_JSON_DEPTH) { dsm_fail(); return -1; }
+    if (dsm_expect(ps, '[') != 0) return -1;
+    dsm_skip_ws(ps);
+    if (ps->p < ps->end && *ps->p == ']') { ps->p++; return 0; }
+    for (;;) {
+        if (dsm_skip_value(ps, depth + 1) != 0) return -1;
+        dsm_skip_ws(ps);
+        if (ps->p < ps->end && *ps->p == ',') { ps->p++; continue; }
+        return dsm_expect(ps, ']');
+    }
+}
+
+static int dsm_match_literal(dsm_parser *ps, const char *lit) {
+    dsm_skip_ws(ps);
+    usize n = 0;
+    while (lit[n]) n++;
+    if ((usize)(ps->end - ps->p) < n) { dsm_fail(); return -1; }
+    for (usize i = 0; i < n; i++) {
+        if (ps->p[i] != lit[i]) { dsm_fail(); return -1; }
+    }
+    ps->p += n;
     return 0;
 }
 
-static int dsm_skip_value(const char **p) {
-    dsm_skip_ws(p);
-    if (**p == '"') {
-        char tmp[256];
-        return dsm_read_string(p, tmp, sizeof(tmp));
+static int dsm_skip_number(dsm_parser *ps) {
+    dsm_skip_ws(ps);
+    if (ps->p >= ps->end) { dsm_fail(); return -1; }
+    if (*ps->p == '-') {
+        ps->p++;
+        if (ps->p >= ps->end) { dsm_fail(); return -1; }
     }
-    if (**p == '{') {
-        (*p)++;
-        int depth = 1;
-        while (depth > 0 && **p) {
-            if (**p == '{') depth++;
-            else if (**p == '}') depth--;
-            else if (**p == '"') { (*p)++; while (**p && **p != '"') (*p)++; if (**p) (*p)++; continue; }
-            if (depth > 0) (*p)++;
+    if (*ps->p < '0' || *ps->p > '9') { dsm_fail(); return -1; }
+    if (*ps->p == '0') {
+        ps->p++;
+        if (ps->p < ps->end && *ps->p >= '0' && *ps->p <= '9') {
+            dsm_fail(); return -1; /* 禁止 01 */
         }
-        return 0;
+    } else {
+        while (ps->p < ps->end && *ps->p >= '0' && *ps->p <= '9') ps->p++;
     }
-    if (**p == '[') {
-        (*p)++;
-        int depth = 1;
-        while (depth > 0 && **p) {
-            if (**p == '[') depth++;
-            else if (**p == ']') depth--;
-            else if (**p == '"') { (*p)++; while (**p && **p != '"') (*p)++; if (**p) (*p)++; continue; }
-            if (depth > 0) (*p)++;
+    if (ps->p < ps->end && *ps->p == '.') {
+        ps->p++;
+        if (ps->p >= ps->end || *ps->p < '0' || *ps->p > '9') {
+            dsm_fail(); return -1;
         }
-        return 0;
+        while (ps->p < ps->end && *ps->p >= '0' && *ps->p <= '9') ps->p++;
     }
-    while (**p && **p != ',' && **p != '}' && **p != ']') (*p)++;
+    if (ps->p < ps->end && (*ps->p == 'e' || *ps->p == 'E')) {
+        ps->p++;
+        if (ps->p < ps->end && (*ps->p == '+' || *ps->p == '-')) ps->p++;
+        if (ps->p >= ps->end || *ps->p < '0' || *ps->p > '9') {
+            dsm_fail(); return -1;
+        }
+        while (ps->p < ps->end && *ps->p >= '0' && *ps->p <= '9') ps->p++;
+    }
     return 0;
+}
+
+static int dsm_skip_value(dsm_parser *ps, u32 depth) {
+    dsm_skip_ws(ps);
+    if (ps->p >= ps->end) { dsm_fail(); return -1; }
+    char c = *ps->p;
+    if (c == '"') {
+        char tmp[256];
+        return dsm_read_string(ps, tmp, sizeof(tmp));
+    }
+    if (c == '{') return dsm_skip_object(ps, depth);
+    if (c == '[') return dsm_skip_array(ps, depth);
+    if (c == 't') return dsm_match_literal(ps, "true");
+    if (c == 'f') return dsm_match_literal(ps, "false");
+    if (c == 'n') return dsm_match_literal(ps, "null");
+    return dsm_skip_number(ps);
+}
+
+static int dsm_read_bool(dsm_parser *ps, int *out) {
+    dsm_skip_ws(ps);
+    if (ps->p < ps->end && *ps->p == 't') {
+        if (dsm_match_literal(ps, "true") != 0) return -1;
+        *out = 1;
+        return 0;
+    }
+    if (ps->p < ps->end && *ps->p == 'f') {
+        if (dsm_match_literal(ps, "false") != 0) return -1;
+        *out = 0;
+        return 0;
+    }
+    dsm_fail();
+    return -1;
+}
+
+static int dsm_read_u32(dsm_parser *ps, u32 *out) {
+    dsm_skip_ws(ps);
+    if (ps->p >= ps->end || *ps->p < '0' || *ps->p > '9') {
+        dsm_fail();
+        return -1;
+    }
+    if (*ps->p == '0' && ps->p + 1 < ps->end &&
+        ps->p[1] >= '0' && ps->p[1] <= '9') {
+        dsm_fail();
+        return -1; /* 与未知数字一致，禁止 stage id 前导零 */
+    }
+    u32 val = 0;
+    while (ps->p < ps->end && *ps->p >= '0' && *ps->p <= '9') {
+        u32 digit = (u32)(*ps->p - '0');
+        if (val > 0xFFFFFFFFu / 10u ||
+            (val == 0xFFFFFFFFu / 10u && digit > 0xFFFFFFFFu % 10u)) {
+            dsm_fail();
+            return -1;
+        }
+        val = val * 10u + digit;
+        ps->p++;
+    }
+    *out = val;
+    return 0;
+}
+
+static int dsm_parse_string_array(dsm_parser *ps, u32 capacity, u32 item_len,
+                                 char *storage, const char **ptrs, u32 *count,
+                                 const char *overflow_sym) {
+    *count = 0;
+    if (dsm_expect(ps, '[') != 0) return -1;
+    dsm_skip_ws(ps);
+    if (ps->p < ps->end && *ps->p == ']') { ps->p++; return 0; }
+    for (;;) {
+        if (*count >= capacity) {
+            g_manifest_error_sym = overflow_sym;
+            dsm_fail();
+            return -1;
+        }
+        u32 idx = *count;
+        char *item = storage + (usize)idx * item_len;
+        if (dsm_read_string(ps, item, item_len) != 0) return -1;
+        if (ptrs) ptrs[idx] = item;
+        (*count)++;
+        dsm_skip_ws(ps);
+        if (ps->p < ps->end && *ps->p == ',') { ps->p++; continue; }
+        return dsm_expect(ps, ']');
+    }
 }
 
 static struct limine_file *dsm_find_boot_module(const char *path) {
@@ -247,30 +411,43 @@ static int streq_static(const char *a, const char *b) {
     return a[i] == b[i];
 }
 
-static void dsm_parse_driver(const char **p, dsm_driver_entry *drv) {
-    drv->depend_count = 0;
-    drv->provide_count = 0;
-    drv->required = 1;
-    drv->boot_module = 0;
-    drv->loaded = 0;
-    drv->resolved = 0;
-    drv->class_id = 0;
+static int dsm_once(u32 *seen, u32 bit) {
+    if (*seen & bit) {
+        dsm_fail();
+        return -1;
+    }
+    *seen |= bit;
+    return 0;
+}
 
-    if (dsm_expect(p, '{') != 0) return;
-    while (**p && **p != '}') {
-        dsm_skip_ws(p);
-        if (**p == '}') break;
+static int dsm_parse_driver(dsm_parser *ps, dsm_driver_entry *drv) {
+    for (usize i = 0; i < sizeof(*drv); i++) ((u8 *)drv)[i] = 0;
+    drv->trusted = -1; /* 未显式声明：stage0-3 兼容信任，stage4 unknown */
+    drv->required = 1;
+    u32 seen = 0;
+    if (dsm_expect(ps, '{') != 0) return -1;
+    dsm_skip_ws(ps);
+    if (ps->p < ps->end && *ps->p == '}') {
+        ps->p++;
+        dsm_fail(); /* 空 driver 对象缺 name/path，不能进入加载流程 */
+        return -1;
+    }
+    for (;;) {
         char key[32];
-        if (dsm_read_string(p, key, sizeof(key)) != 0) return;
-        dsm_expect(p, ':');
+        if (dsm_read_string(ps, key, sizeof(key)) != 0 ||
+            dsm_expect(ps, ':') != 0) { dsm_fail(); return -1; }
 
         if (streq_static(key, "name")) {
-            dsm_read_string(p, drv->name, sizeof(drv->name));
+            if (dsm_once(&seen, 1u << 0) ||
+                dsm_read_string(ps, drv->name, sizeof(drv->name)) != 0 ||
+                !drv->name[0]) { dsm_fail(); return -1; }
         } else if (streq_static(key, "path")) {
-            dsm_read_string(p, drv->path, sizeof(drv->path));
+            if (dsm_once(&seen, 1u << 1) ||
+                dsm_read_string(ps, drv->path, sizeof(drv->path)) != 0) return -1;
         } else if (streq_static(key, "class")) {
             char cls[32];
-            dsm_read_string(p, cls, sizeof(cls));
+            if (dsm_once(&seen, 1u << 2) ||
+                dsm_read_string(ps, cls, sizeof(cls)) != 0) return -1;
             if (streq_static(cls, "platform")) drv->class_id = 1;
             else if (streq_static(cls, "bus")) drv->class_id = 2;
             else if (streq_static(cls, "interrupt")) drv->class_id = 3;
@@ -282,130 +459,336 @@ static void dsm_parse_driver(const char **p, dsm_driver_entry *drv) {
             else if (streq_static(cls, "net")) drv->class_id = 9;
             else if (streq_static(cls, "input")) drv->class_id = 10;
         } else if (streq_static(key, "required")) {
-            dsm_skip_ws(p);
-            if (**p == 't') { drv->required = 1; (*p) += 4; }
-            else if (**p == 'f') { drv->required = 0; (*p) += 5; }
+            int required = 1;
+            if (dsm_once(&seen, 1u << 3) ||
+                dsm_read_bool(ps, &required) != 0) return -1;
+            drv->required = (u32)required;
         } else if (streq_static(key, "depends")) {
-            if (dsm_expect(p, '[') != 0) return;
-            while (**p && **p != ']') {
-                dsm_skip_ws(p);
-                if (**p == ']') break;
-                if (drv->depend_count < DSM_MAX_DEPENDS) {
-                    dsm_read_string(p, drv->depends[drv->depend_count], 32);
-                    drv->depend_count++;
-                } else { dsm_skip_value(p); }
-                dsm_skip_ws(p);
-                if (**p == ',') { (*p)++; continue; }
-                if (**p == ']') break;
-            }
-            dsm_expect(p, ']');
+            if (dsm_once(&seen, 1u << 4) ||
+                dsm_parse_string_array(ps, DSM_MAX_DEPENDS, 32,
+                                       &drv->depends[0][0], 0,
+                                       &drv->depend_count, "depends") != 0) return -1;
         } else if (streq_static(key, "provides")) {
-            if (dsm_expect(p, '[') != 0) return;
-            while (**p && **p != ']') {
-                dsm_skip_ws(p);
-                if (**p == ']') break;
-                if (drv->provide_count < DSM_MAX_PROVIDES) {
-                    dsm_read_string(p, drv->provides[drv->provide_count], 32);
-                    drv->provide_count++;
-                } else { dsm_skip_value(p); }
-                dsm_skip_ws(p);
-                if (**p == ',') { (*p)++; continue; }
-                if (**p == ']') break;
-            }
-            dsm_expect(p, ']');
-        } else {
-            dsm_skip_value(p);
+            if (dsm_once(&seen, 1u << 5) ||
+                dsm_parse_string_array(ps, DSM_MAX_PROVIDES, 32,
+                                       &drv->provides[0][0], 0,
+                                       &drv->provide_count, "provides") != 0) return -1;
+        } else if (streq_static(key, "allowed_services")) {
+            if (dsm_once(&seen, 1u << 6) ||
+                dsm_parse_string_array(ps, DKM_BUS_MAX_RULES, DKM_BUS_RULE_LEN,
+                                       &drv->allowed_services[0][0], drv->allowed_ptrs,
+                                       &drv->allowed_count, "allowed_services") != 0) return -1;
+        } else if (streq_static(key, "trusted")) {
+            if (dsm_once(&seen, 1u << 7) ||
+                dsm_read_bool(ps, &drv->trusted) != 0) return -1;
+        } else if (dsm_skip_value(ps, 0) != 0) {
+            return -1;
         }
-        dsm_skip_ws(p);
-        if (**p == ',') (*p)++;
+        dsm_skip_ws(ps);
+        if (ps->p >= ps->end) { dsm_fail(); return -1; }
+        if (*ps->p == '}') {
+            ps->p++;
+            if (!(seen & 1u) || !drv->path[0]) dsm_fail();
+            return g_manifest_parse_failed ? -1 : 0;
+        }
+        if (*ps->p != ',') { dsm_fail(); return -1; }
+        ps->p++;
     }
-    dsm_expect(p, '}');
 }
 
-static void dsm_parse_stage(const char **p, dsm_stage_entry *stage) {
-    stage->driver_count = 0;
-    if (dsm_expect(p, '{') != 0) return;
-    while (**p && **p != '}') {
-        dsm_skip_ws(p);
-        if (**p == '}') break;
+static int dsm_parse_stage(dsm_parser *ps, dsm_stage_entry *stage) {
+    for (usize i = 0; i < sizeof(*stage); i++) ((u8 *)stage)[i] = 0;
+    stage->required = 1;
+    u32 seen = 0;
+    if (dsm_expect(ps, '{') != 0) return -1;
+    dsm_skip_ws(ps);
+    if (ps->p < ps->end && *ps->p == '}') {
+        ps->p++;
+        dsm_fail(); /* stage 缺 id 会默认 0 并误享早期 trusted，必须拒绝 */
+        return -1;
+    }
+    for (;;) {
         char key[32];
-        if (dsm_read_string(p, key, sizeof(key)) != 0) return;
-        dsm_expect(p, ':');
+        if (dsm_read_string(ps, key, sizeof(key)) != 0 ||
+            dsm_expect(ps, ':') != 0) { dsm_fail(); return -1; }
 
         if (streq_static(key, "id")) {
-            dsm_skip_ws(p);
-            u32 val = 0;
-            while (**p >= '0' && **p <= '9') { val = val * 10 + (u32)(**p - '0'); (*p)++; }
-            stage->id = val;
+            if (dsm_once(&seen, 1u << 0) ||
+                dsm_read_u32(ps, &stage->id) != 0) return -1;
         } else if (streq_static(key, "name")) {
-            dsm_read_string(p, stage->name, sizeof(stage->name));
+            if (dsm_once(&seen, 1u << 1) ||
+                dsm_read_string(ps, stage->name, sizeof(stage->name)) != 0) return -1;
         } else if (streq_static(key, "required")) {
-            dsm_skip_ws(p);
-            if (**p == 't') { stage->required = 1; (*p) += 4; }
-            else if (**p == 'f') { stage->required = 0; (*p) += 5; }
+            int required = 1;
+            if (dsm_once(&seen, 1u << 2) ||
+                dsm_read_bool(ps, &required) != 0) return -1;
+            stage->required = (u32)required;
         } else if (streq_static(key, "drivers")) {
-            if (dsm_expect(p, '[') != 0) return;
-            while (**p && **p != ']') {
-                dsm_skip_ws(p);
-                if (**p == ']') break;
-                if (stage->driver_count < DSM_MAX_DRIVERS_PER_STAGE) {
-                    dsm_parse_driver(p, &stage->drivers[stage->driver_count]);
+            if (dsm_once(&seen, 1u << 3) || dsm_expect(ps, '[') != 0) return -1;
+            dsm_skip_ws(ps);
+            if (ps->p < ps->end && *ps->p == ']') { ps->p++; }
+            else {
+                for (;;) {
+                    if (stage->driver_count >= DSM_MAX_DRIVERS_PER_STAGE) {
+                        g_manifest_error_sym = "drivers";
+                        dsm_fail();
+                        return -1;
+                    }
+                    u32 idx = stage->driver_count;
+                    if (dsm_parse_driver(ps, &stage->drivers[idx]) != 0) return -1;
                     stage->driver_count++;
-                } else {
-                    dsm_skip_value(p);
+                    dsm_skip_ws(ps);
+                    if (ps->p >= ps->end) { dsm_fail(); return -1; }
+                    if (*ps->p == ',') { ps->p++; continue; }
+                    if (*ps->p != ']') { dsm_fail(); return -1; }
+                    ps->p++;
+                    break;
                 }
-                dsm_skip_ws(p);
-                if (**p == ',') { (*p)++; continue; }
-                if (**p == ']') break;
             }
-            dsm_expect(p, ']');
-        } else {
-            dsm_skip_value(p);
+        } else if (dsm_skip_value(ps, 0) != 0) {
+            return -1;
         }
-        dsm_skip_ws(p);
-        if (**p == ',') (*p)++;
+        dsm_skip_ws(ps);
+        if (ps->p >= ps->end) { dsm_fail(); return -1; }
+        if (*ps->p == '}') {
+            ps->p++;
+            if (!(seen & 1u)) dsm_fail();
+            return g_manifest_parse_failed ? -1 : 0;
+        }
+        if (*ps->p != ',') { dsm_fail(); return -1; }
+        ps->p++;
     }
-    dsm_expect(p, '}');
+}
+
+static int dsm_parse_manifest(const char *text, u64 size);
+
+/* 解析器负向自测只验证结构拒绝与全表清空；自测期间由
+ * g_manifest_selftest_no_panic 抑制 panic，正常启动路径仍零降级。 */
+
+static usize dsm_test_len(const char *s) {
+    usize n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static void dsm_clear_stages(void) {
+    for (usize i = 0; i < sizeof(g_stages); i++) ((u8 *)g_stages)[i] = 0;
+    g_stage_count = 0;
+}
+
+int dsm_manifest_selftest_run(void) {
+    static const char good[] =
+        "{\"stages\":[{\"id\":0,\"drivers\":[{\"name\":\"x\",\"path\":\"x.drv\","
+        "\"depends\":[\"a\",\"b\"],\"allowed_services\":[\"kern.log.*\"]}]}]}";
+    static const char *bad[] = {
+        "{\"stages\":[{\"id\":0,\"drivers\":[{\"name\":\"x\"}]}",
+        "{\"stages\":[{\"id\":0}",
+        "{\"stages\":[]} garbage",
+        "{\"stages\":[]",
+        "{\"stages\":[]}}",
+        "",
+        "{\"stages\":[],}",
+        "{\"stages\":[],\"stages\":[]}",
+        "{\"stages\":[{\"id\":0,\"id\":1}]}",
+        "{\"stages\":[{\"id\":0,\"drivers\":[{\"name\":\"x\",\"path\":\"x\"},{\"name\":\"y\",}]}]}",
+        "{\"stages\":[{\"id\":0,\"drivers\":[{\"name\":\"abcdefghijklmnopqrstuvwxyz0123456\",\"path\":\"x\"}]}]}",
+        "{\"stages\":[{\"id\":0,\"drivers\":[{\"path\":\"x.drv\"}]}]}",
+        "{\"stages\":[{\"id\":0,\"drivers\":[{\"name\":\"x\"}]}]}",
+        "{\"stages\":[{\"id\":0,\"drivers\":[{\"name\":\"x\",\"path\":\"\"}]}]}",
+        "{\"stages\":[{\"id\":0,\"drivers\":[{}]}]}",
+        "{\"stages\":[{\"name\":\"no-id\",\"drivers\":[]}]}",
+        ("{\"stages\":[{\"id\":0,\"drivers\":[{\"name\":\"x\",\"path\":\"x\"}]},"
+         "{\"id\":1,\"drivers\":[{\"name\":\"\",\"path\":\"x\"}]}]}"),
+        "{\"stages\":[{\"id\":00}]}",
+        "{\"stages\":[{\"id\":01}]}",
+        "{\"stages\":[],\"unknown\":01}",
+        "{\"stages\":[],\"unknown\":1.}",
+        "{\"stages\":[],\"unknown\":1e}",
+    };
+    int failed = 0;
+    dsm_clear_stages();
+    g_manifest_parse_failed = 0;
+    if (dsm_parse_manifest(good, sizeof(good) - 1) != 0 ||
+        g_manifest_parse_failed || g_stage_count != 1 ||
+        g_stages[0].driver_count != 1 ||
+        g_stages[0].drivers[0].depend_count != 2 ||
+        g_stages[0].drivers[0].allowed_count != 1) failed = __LINE__;
+    g_manifest_selftest_no_panic = 1;
+    for (u32 i = 0; i < sizeof(bad) / sizeof(bad[0]) && !failed; i++) {
+        if (dsm_parse_manifest(bad[i], dsm_test_len(bad[i])) == 0 ||
+            !g_manifest_parse_failed || g_stage_count != 0) {
+            failed = __LINE__;
+        }
+    }
+    /* 定长缓冲区：合法根对象后内嵌 NUL+垃圾也必须拒绝，不能按 C 字符串提前结束。 */
+    {
+        static const char embedded[] = "{\"stages\":[]}\0garbage";
+        if (dsm_parse_manifest(embedded, sizeof(embedded) - 1) == 0 ||
+            g_stage_count != 0) failed = __LINE__;
+    }
+    /* 无 NUL 的截断输入：长度减一，解析器不得越过 end 读取。 */
+    if (!failed) {
+        static const char truncated[] = "{\"stages\":[{\"id\":0,\"drivers\":[]}]}";
+        if (dsm_parse_manifest(truncated, sizeof(truncated) - 2) == 0 ||
+            g_stage_count != 0) failed = __LINE__;
+    }
+    /* 容量溢出：构造第 5 个 depends / 第 5 个 provides / 第 13 个 driver。 */
+    if (!failed) {
+        char fixture[2048];
+        usize n = 0;
+        const char *prefix = "{\"stages\":[{\"id\":0,\"drivers\":[{\"name\":\"x\",\"path\":\"x\","
+                             "\"depends\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}]}]}";
+        while (prefix[n]) { fixture[n] = prefix[n]; n++; }
+        if (dsm_parse_manifest(fixture, n) == 0 || g_stage_count != 0)
+            failed = __LINE__;
+    }
+    if (!failed) {
+        char fixture[2048];
+        usize n = 0;
+        const char *prefix = "{\"stages\":[{\"id\":0,\"drivers\":[{\"name\":\"x\",\"path\":\"x\","
+                             "\"provides\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}]}]}";
+        while (prefix[n]) { fixture[n] = prefix[n]; n++; }
+        if (dsm_parse_manifest(fixture, n) == 0 || g_stage_count != 0)
+            failed = __LINE__;
+    }
+    if (!failed) {
+        char fixture[4096];
+        usize n = 0;
+        const char *prefix = "{\"stages\":[{\"id\":0,\"drivers\":[";
+        while (prefix[n]) { fixture[n] = prefix[n]; n++; }
+        for (u32 i = 0; i < DSM_MAX_DRIVERS_PER_STAGE + 1; i++) {
+            const char *item = i == 0 ? "{\"name\":\"x\",\"path\":\"x\"}" : ",{\"name\":\"x\",\"path\":\"x\"}";
+            while (*item) fixture[n++] = *item++;
+        }
+        const char *suffix = "]}]}";
+        while (*suffix) fixture[n++] = *suffix++;
+        if (dsm_parse_manifest(fixture, n) == 0 || g_stage_count != 0)
+            failed = __LINE__;
+    }
+    if (!failed) {
+        char fixture[2048];
+        usize n = 0;
+        const char *prefix = "{\"stages\":[],\"unknown\":";
+        while (prefix[n]) { fixture[n] = prefix[n]; n++; }
+        for (u32 i = 0; i < DSM_MAX_JSON_DEPTH + 2; i++) fixture[n++] = '[';
+        fixture[n++] = '0';
+        for (u32 i = 0; i < DSM_MAX_JSON_DEPTH + 2; i++) fixture[n++] = ']';
+        fixture[n++] = '}';
+        if (dsm_parse_manifest(fixture, n) == 0 || g_stage_count != 0)
+            failed = __LINE__;
+    }
+    if (!failed) {
+        char fixture[8192];
+        usize n = 0;
+        const char *prefix = "{\"stages\":[";
+        while (prefix[n]) { fixture[n] = prefix[n]; n++; }
+        for (u32 i = 0; i < DSM_MAX_STAGES + 1; i++) {
+            const char *item = i == 0 ? "{\"id\":0}" : ",{\"id\":0}";
+            while (*item) fixture[n++] = *item++;
+        }
+        const char *suffix = "]}";
+        while (*suffix) fixture[n++] = *suffix++;
+        if (dsm_parse_manifest(fixture, n) == 0 || g_stage_count != 0)
+            failed = __LINE__;
+    }
+    if (!failed) {
+        char fixture[4096];
+        usize n = 0;
+        const char *prefix = "{\"stages\":[{\"id\":0,\"drivers\":[{\"name\":\"x\",\"path\":\"x\","
+                             "\"allowed_services\":[";
+        while (prefix[n]) { fixture[n] = prefix[n]; n++; }
+        for (u32 i = 0; i < DKM_BUS_MAX_RULES + 1; i++) {
+            const char *item = i == 0 ? "\"srv.x\"" : ",\"srv.x\"";
+            while (*item) fixture[n++] = *item++;
+        }
+        const char *suffix = "]}]}]}";
+        while (*suffix) fixture[n++] = *suffix++;
+        if (dsm_parse_manifest(fixture, n) == 0 || g_stage_count != 0)
+            failed = __LINE__;
+    }
+    g_manifest_selftest_no_panic = 0;
+    dsm_clear_stages();
+    g_manifest_parse_failed = 0;
+    log_hex64("[DSM] manifest parser selftest fail_line=", (u64)(i64)failed);
+    return failed;
 }
 
 static int dsm_parse_manifest(const char *text, u64 size) {
-    g_stage_count = 0;
-    const char *p = text;
-    const char *end = text + size;
+    dsm_clear_stages();
+    g_manifest_parse_failed = 0;
+    g_manifest_error_sym = 0;
+    dsm_parser ps = { text, text + size };
+    int stages_seen = 0;
 
-    while (p < end && *p) {
-        dsm_skip_ws(&p);
-        if (p >= end || !*p) break;
-        if (*p == '{' || *p == '}') { p++; continue; }
-        if (*p == ',' || *p == ':') { p++; continue; }
-        if (*p == '[' || *p == ']') { p++; continue; }
-
+    if (dsm_expect(&ps, '{') != 0) goto malformed;
+    dsm_skip_ws(&ps);
+    if (ps.p < ps.end && *ps.p == '}') { ps.p++; goto done; }
+    for (;;) {
         char key[32];
-        if (dsm_read_string(&p, key, sizeof(key)) != 0) break;
-        dsm_expect(&p, ':');
+        if (dsm_read_string(&ps, key, sizeof(key)) != 0 ||
+            dsm_expect(&ps, ':') != 0) goto malformed;
 
         if (streq_static(key, "stages")) {
-            if (dsm_expect(&p, '[') != 0) {
-                /* 严格错误策略插桩：stage 解析失败零降级（DKM-E08） */
-                panic_full("DKM-E08 MANIFEST STAGES PARSE FAILED",
-                           "dsm_parse_manifest: stages array malformed", 0);
-                return -1;
-            }
-            while (p < end && *p) {
-                dsm_skip_ws(&p);
-                if (*p == ']') { p++; break; }
-                if (g_stage_count < DSM_MAX_STAGES) {
-                    dsm_parse_stage(&p, &g_stages[g_stage_count]);
+            if (stages_seen) { dsm_fail(); goto malformed; }
+            stages_seen = 1;
+            if (dsm_expect(&ps, '[') != 0) goto malformed;
+            dsm_skip_ws(&ps);
+            if (ps.p < ps.end && *ps.p == ']') { ps.p++; }
+            else {
+                for (;;) {
+                    if (g_stage_count >= DSM_MAX_STAGES) {
+                        g_manifest_error_sym = "stages";
+                        dsm_fail();
+                        goto malformed;
+                    }
+                    u32 idx = g_stage_count;
+                    if (dsm_parse_stage(&ps, &g_stages[idx]) != 0) goto malformed;
                     g_stage_count++;
+                    dsm_skip_ws(&ps);
+                    if (ps.p >= ps.end) { dsm_fail(); goto malformed; }
+                    if (*ps.p == ',') { ps.p++; continue; }
+                    if (*ps.p != ']') { dsm_fail(); goto malformed; }
+                    ps.p++;
+                    break;
                 }
-                dsm_skip_ws(&p);
-                if (*p == ',') p++;
             }
-        } else {
-            dsm_skip_value(&p);
+        } else if (dsm_skip_value(&ps, 0) != 0) {
+            goto malformed;
         }
-        dsm_skip_ws(&p);
-        if (*p == ',' || *p == '}' || *p == ']') p++;
+        dsm_skip_ws(&ps);
+        if (ps.p >= ps.end) { dsm_fail(); goto malformed; }
+        if (*ps.p == '}') { ps.p++; break; }
+        if (*ps.p != ',') { dsm_fail(); goto malformed; }
+        ps.p++;
+    }
+done:
+    dsm_skip_ws(&ps);
+    /* boot module 通常携带终末 NUL；只允许恰好一个位于 end-1 的 NUL。 */
+    if (ps.p + 1 == ps.end && *ps.p == 0) ps.p++;
+    if (ps.p != ps.end || !stages_seen) dsm_fail();
+    goto commit;
+
+malformed:
+    dsm_fail(); /* 任何子解析 -1 都必须进入同一失败清理，不能只看旧标志 */
+
+commit:
+    if (g_manifest_parse_failed) {
+        g_stage_count = 0;   /* 绝不允许后续按名加载复用半张策略表 */
+        if (!g_manifest_selftest_no_panic) {
+            if (g_manifest_error_sym && streq_static(g_manifest_error_sym, "allowed_services")) {
+                panic_full("DKM-E56 TOO MANY SERVICE RULES",
+                           "manifest: allowed_services exceeds DKM_BUS_MAX_RULES", 0);
+            } else if (g_manifest_error_sym) {
+                log_error("[DSM] fixed manifest capacity exceeded: ");
+                log_info(g_manifest_error_sym);
+                panic_full("DKM-E58 MANIFEST CAPACITY EXCEEDED",
+                           "dkm: depends/provides/drivers/stages overflow; refusing partial policy", 0);
+            } else {
+                panic_full("DKM-E58 MANIFEST MALFORMED",
+                           "dkm: bounded JSON/root structure invalid; refusing partial policy", 0);
+            }
+        }
+        return -1;
     }
     return 0;
 }
@@ -419,6 +802,7 @@ static int dsm_ensure_manifest(void) {
     struct limine_file *manifest_file;
     u64 i;
 
+    if (g_manifest_parse_failed) return -1;
     if (g_stage_count) return 0;
     rsp = g_module_request.response;
     if (!rsp) {
@@ -447,7 +831,10 @@ static int dsm_ensure_manifest(void) {
     }
 
     log_info("[DSM] parsing manifest");
-    dsm_parse_manifest((const char *)manifest_file->address, manifest_file->size);
+    if (dsm_parse_manifest((const char *)manifest_file->address,
+                           manifest_file->size) != 0) {
+        return -1;
+    }
     log_info("[DSM] manifest parsed");
     log_hex64("[DSM] stages=", (u64)g_stage_count);
     return 0;
@@ -568,7 +955,11 @@ static void dsm_load_stage_range(const ini_config *cfg, int limit_stage, u32 max
                     continue;
                 }
 
-                result = dkm_load_elf_rel(mod_addr, mod_size, &symbols);
+                int trusted = drv->trusted >= 0 ? drv->trusted : (stage->id < 4);
+                result = dkm_load_elf_rel_policy_named(mod_addr, mod_size, &symbols,
+                                                       drv->allowed_ptrs, drv->allowed_count,
+                                                       trusted, dkm_hash_for_path(drv->path),
+                                                       drv->name);
                 if (result != 0) {
                     log_error("[DSM] load failed");
                     if (drv->required && stage->required) {
@@ -679,7 +1070,11 @@ static void dsm_load_named_impl(const ini_config *cfg, const char *name, int str
                            "dsm_load_named: named driver symbol scan failed", 0);
                 return;
             }
-            result = dkm_load_elf_rel(mod_addr, mod_size, &symbols);
+            int trusted = drv->trusted >= 0 ? drv->trusted : (stage->id < 4);
+            result = dkm_load_elf_rel_policy_named(mod_addr, mod_size, &symbols,
+                                                   drv->allowed_ptrs, drv->allowed_count,
+                                                   trusted, dkm_hash_for_path(drv->path),
+                                                   drv->name);
             if (result != 0) {
                 log_error("[DSM] load failed");
                 /* 严格错误策略插桩：named 驱动加载失败零降级（DKM-E15） */

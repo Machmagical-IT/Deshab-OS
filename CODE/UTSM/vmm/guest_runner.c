@@ -184,7 +184,11 @@ static void ap_guest_main(void *arg) {
                     panic_full("WIN-E24 WINDOWS AUTOSTART FAILED",
                                "Windows OVMF launch failed", 0);
                 } else {
-                    guest_progress_set(GUEST_SLOT_WINDOWS, 1, GUEST_PHASE_READY, 100, 0);
+                    /* windows_guest_launch returns after marking the VM stopped.
+                     * Only a live agent handshake can attest user-mode readiness. */
+                    guest_progress_set(GUEST_SLOT_WINDOWS, 1, GUEST_PHASE_STOPPED,
+                                       GUEST_PROGRESS_PCT_UNKNOWN, 0);
+                    log_info("[GUEST] windows stopped (agent offline)");
                 }
             } else {
                 log_info("[GUEST] windows prepared (autostart=0)");

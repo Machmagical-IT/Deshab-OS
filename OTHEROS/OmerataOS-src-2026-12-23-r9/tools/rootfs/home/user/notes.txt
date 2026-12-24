@@ -1,0 +1,10 @@
+todo
+----
+[x] stage1 MBR loader
+[x] stage2 with VBE mode probing
+[x] C kernel with GDT / IDT / PIC
+[x] ext4 read driver
+[x] window manager + shell
+[ ] write support for ext4
+[ ] ring 3 user mode + syscalls
+[ ] sound driver

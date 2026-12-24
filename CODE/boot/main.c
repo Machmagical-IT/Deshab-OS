@@ -153,9 +153,17 @@ static u32 g_want_w, g_want_h;   /* FUCK [boot] gop_width/gop_height，0=自动 
 static u64 alloc_pages(usize bytes) {
     usize pages = (bytes + EFI_PAGE_SIZE - 1) / EFI_PAGE_SIZE;
     if (!pages) pages = 1;
-    EFI_PHYSICAL_ADDRESS p = 0;
-    EFI_STATUS st = BS->AllocatePages(AllocateAnyPages, EfiLoaderData, pages, &p);
-    if (st != EFI_SUCCESS) return 0;
+    /* 优先低于 4G：firmware 的磁盘/IDE 驱动在部分实现上只能对 32-bit
+     * 物理地址做 DMA。引导正在把整个 WIM/ESP 载入内存，一旦
+     * AllocateAnyPages 把大块缓冲区放到 4G 以上，DMA 写入会被
+     * 截断（写错页表/堆）。因此先尝试 4G 以下，失败才回退到任意地址。 */
+    EFI_PHYSICAL_ADDRESS p = 0xFFFFFFFFULL;
+    EFI_STATUS st = BS->AllocatePages(AllocateMaxAddress, EfiLoaderData, pages, &p);
+    if (st != EFI_SUCCESS) {
+        p = 0;
+        st = BS->AllocatePages(AllocateAnyPages, EfiLoaderData, pages, &p);
+        if (st != EFI_SUCCESS) return 0;
+    }
     return (u64)p;
 }
 
@@ -216,6 +224,10 @@ static int fs_read(const char *path, void **out, u64 *out_size, int need) {
 
     u64 mem = alloc_pages(size ? size : 1);
     if (!mem) { log_hex2("[boot]   alloc failed size=", size); f->Close(f); return -4; }
+    if (!g_plan && size >= (4u << 20)) {
+        log_hex2("[boot]   file bytes=", size);
+        log_hex2("[boot]   file phys=", mem);
+    }
     u8 *dst = (u8 *)mem;
     u64 got = 0;
     while (got < size) {
@@ -226,8 +238,11 @@ static int fs_read(const char *path, void **out, u64 *out_size, int need) {
             log_hex2("[boot]   read got=", got);
             f->Close(f); return -5;
         }
+        u64 prev_got = got;
         got += chunk;
         if (!g_plan) g_bytes_loaded += chunk;
+        if (!g_plan && (got >> 26) != (prev_got >> 26))
+            log_hex2("[boot]   read mb=", got >> 20);
         anim_pump();
     }
     f->Close(f);
@@ -730,6 +745,37 @@ static limine_memmap_response *build_memmap_response(u8 *map, usize size, usize 
     return rsp;
 }
 
+/* build_memmap_response() 使用的是建页表和装载响应之前的快照。之后的
+ * AllocatePages/AllocatePool 会把其中一些 EfiConventionalMemory 页改成
+ * EfiLoaderData；若仍把这些旧项报告为 USABLE，UTSM DMA/EPT 分配器就会
+ * 回收正在使用的页表、栈或 Limine 响应，并在清零时摧毁宿主映射。
+ *
+ * 在每次 ExitBootServices 前用最新快照消毒：旧 USABLE 项只要与任一最新
+ * 非 conventional 描述符重叠，就整条降级为 RESERVED。不尝试原地拆分，
+ * 宁可少给一部分 RAM，也绝不把活动引导页交给内核分配器。 */
+static void sanitize_memmap_response(limine_memmap_response *rsp,
+                                     u8 *map, usize size, usize dsz) {
+    if (!rsp || !map || !dsz) return;
+    u64 downgraded = 0;
+    for (u64 i = 0; i < rsp->entry_count; i++) {
+        limine_memmap_entry *e = rsp->entries[i];
+        if (!e || e->type != 0) continue;
+        u64 eb = e->base, ee = eb + e->length;
+        for (usize off = 0; off + dsz <= size; off += dsz) {
+            EFI_MEMORY_DESCRIPTOR *d = (EFI_MEMORY_DESCRIPTOR *)(map + off);
+            if (d->Type == EfiConventionalMemory) continue;
+            u64 db = d->PhysicalStart;
+            u64 de = db + d->NumberOfPages * EFI_PAGE_SIZE;
+            if (eb < de && db < ee) {
+                e->type = 1;  /* LIMINE_MEMMAP_RESERVED */
+                downgraded++;
+                break;
+            }
+        }
+    }
+    log_hex2("[boot] memmap stale usable entries reserved=", downgraded);
+}
+
 /* ===================================================================
  * 11. 引导末段：GDT / CR3 / 栈切换 / 跳转
  * =================================================================== */
@@ -926,6 +972,9 @@ static void load_payloads(void **kdata, u64 *ksize) {
             log2("[boot] BOOT-E13 manifest missing", 0); splash_fail(); halt_forever();
         }
         add_module("/driver/manifest.json", mdata, msize, "dkm:manifest");
+        void *hdata = 0; u64 hsize = 0;
+        if (fs_read("/driver/DRIVER.SHA", &hdata, &hsize, 1) == 0)
+            add_module("/driver/DRIVER.SHA", hdata, hsize, "dkm:hashes");
         if (!g_plan) { log2("[boot] loaded manifest", 0); splash_stage("LOADING DRIVERS"); }
         load_driver_modules_from_manifest((const u8 *)mdata, msize);
     }
@@ -1208,6 +1257,7 @@ void efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st) {
             u8 *m2 = 0; usize s2 = 0, d2 = 0, k2 = 0; u32 v2 = 0;
             EFI_STATUS gm = get_memory_map(&m2, &s2, &d2, &k2, &v2);
             if (gm != EFI_SUCCESS) { log_hex2("[boot] GetMemoryMap retry failed, st=", gm); break; }
+            sanitize_memmap_response(mm_rsp, m2, s2, d2);
             log2("[boot] calling ExitBootServices", 0);
             EFI_STATUS es = BS->ExitBootServices(image, k2);
             log_hex2("[boot] ExitBootServices st=", es);

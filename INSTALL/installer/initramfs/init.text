@@ -2,13 +2,13 @@
 #
 # DeshabOS Installer —— 文本安装器（图形安装器的后备路径）
 #
-# 流程：挂载伪文件系统 → 枚举镜像源磁盘（宿主机只读 virtio-blk 直通，
-#       serial=文件名）→ 选镜像 → 选目标盘（二次确认）→ 复制写盘 → 关机
+# 流程：挂载伪文件系统 → 枚举镜像源 → 选镜像 → 选目标盘（二次确认）
+#       → 调用 Go 核心重分区/格式化/逐文件复制并全量校验 → 停留诊断 shell
 #
 # 安装器不联网：镜像来自 ISO/run_installer.bat 以 readonly virtio-blk 接入的
 # 宿主机 deshab-*.img 文件。
 #
-# 设计：任何致命错误打印 INSTALLER-E## 后关机，绝不带病继续。
+# 设计：任何致命错误打印 INSTALLER-E## 后停留，绝不自动重启/关机或带病继续。
 
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export PATH
@@ -18,10 +18,10 @@ fatal() {
     echo
     echo "=============================================="
     echo " INSTALLER-$1  $2"
-    echo " 安装已中止，15 秒后关机。"
+    echo " 安装已中止，不会自动关机或重启。"
+    echo " 可在诊断 shell 中查看 /proc/mounts、dmesg 和日志。"
     echo "=============================================="
-    sleep 15
-    poweroff -f
+    exec /bin/sh
 }
 
 msg() { echo "[installer] $*"; }
@@ -44,6 +44,7 @@ arg() { echo "$CMDLINE" | tr ' ' '\n' | sed -n "s/^$1=//p" | head -n1; }
 # 看起来就是"卡在内核日志最后一行"）。默认用 VT（tty0），只有 GRUB
 # 的串口项显式传 installer.console=serial 时才用串口。
 CONSEL=$(arg installer.console)
+[ -n "$DESHAB_TEXT_CONSOLE" ] && CONSEL=$DESHAB_TEXT_CONSOLE
 if [ "$CONSEL" = "serial" ]; then
     CON=/dev/ttyS0
 else
@@ -58,7 +59,9 @@ echo "        DeshabOS Installer (text)"
 echo "=============================================="
 
 # ---------- 2. 镜像源清单 ----------
-# 宿主机把每个 deshab-*.img 以只读 virtio-blk 接入，文件名写在 serial。
+# 两条来源：
+#   1) QEMU：宿主机把每个 deshab-*.img 以只读 virtio-blk 接入，文件名在 serial；
+#   2) 物理 U 盘：init 已把 U 盘数据分区（exFAT）挂到 /mnt/usbN，直接读 *.img。
 : > /tmp/imgs
 for d in /sys/block/vd*; do
     [ -e "$d" ] || continue
@@ -71,26 +74,43 @@ for d in /sys/block/vd*; do
     [ "$ser" = "deshab-target.img" ] && continue
     sz=$(( $(cat "$d/size" 2>/dev/null || echo 0) * 512 ))
     [ "$sz" -gt 0 ] || continue
-    echo "$sz ${d#/sys/block/} $ser" >> /tmp/imgs
+    echo "$sz /dev/${d#/sys/block/} $ser" >> /tmp/imgs
 done
-[ -s /tmp/imgs ] || fatal E18 "没有发现镜像磁盘（请确认 run_installer.bat 已把本文件夹的 deshab-*.img 以只读磁盘接入虚拟机）"
+for f in /mnt/usb*/*.img; do
+    [ -f "$f" ] || continue
+    sz=$(wc -c < "$f" 2>/dev/null || echo 0)
+    [ "$sz" -gt 0 ] || continue
+    echo "$sz $f $(basename "$f")" >> /tmp/imgs
+done
+[ -s /tmp/imgs ] || {
+    echo
+    echo "================ DIAG ================"
+    echo "block:"; ls /sys/block 2>/dev/null
+    echo "sd parts:"; ls -d /sys/block/sd*/sd* 2>/dev/null | head -n 12
+    echo "dev sd:"; ls /dev/sd* 2>/dev/null
+    echo "usb devices:"; ls /sys/bus/usb/devices 2>/dev/null
+    echo "fs:"; grep -i -E 'exfat|vfat|ext4' /proc/filesystems 2>/dev/null
+    echo "mounts:"; grep -E 'usb|sd' /proc/mounts 2>/dev/null
+    echo "dmesg tail:"; dmesg 2>/dev/null | tail -n 25
+    echo "======================================"
+    fatal E18 "没有发现镜像（请确认 U 盘数据分区内有 deshab-*.img，或 run_installer.bat 已直通镜像磁盘）"
+}
 
 echo
 echo "可用镜像："
 N=0
-while read -r SZ DEV SER; do
+while read -r SZ SRCPATH SER; do
     N=$((N + 1))
-    printf "  [%d] %-24s %6s GiB  (/dev/%s)\n" "$N" "$SER" "$(( SZ / 1024 / 1024 / 1024 ))" "$DEV"
+    printf "  [%d] %-24s %6s GiB  (%s)\n" "$N" "$SER" "$(( SZ / 1024 / 1024 / 1024 ))" "$SRCPATH"
 done < /tmp/imgs
 echo
 printf "请输入镜像编号（回车选第一个，共 $N 个）: "
 read SEL <"$CON"
 [ -n "$SEL" ] || SEL=1
-SRCDEV=$(awk -v n="$SEL" 'NR==n{print $2}' /tmp/imgs)
+SRC=$(awk -v n="$SEL" 'NR==n{print $2}' /tmp/imgs)
 SRCSER=$(awk -v n="$SEL" 'NR==n{print $3}' /tmp/imgs)
-[ -n "$SRCDEV" ] || fatal E18 "镜像编号无效: $SEL"
-SRC="/dev/$SRCDEV"
-SRCSZ=$(awk -v d="$SRCDEV" '$2==d{print $1}' /tmp/imgs)
+[ -n "$SRC" ] || fatal E18 "镜像编号无效: $SEL"
+SRCSZ=$(awk -v n="$SEL" 'NR==n{print $1}' /tmp/imgs)
 NEED_SECTORS=$(( (SRCSZ + 511) / 512 ))
 msg "源镜像: $SRCSER ($SRC, $SRCSZ 字节)"
 
@@ -105,6 +125,14 @@ for d in /sys/block/*; do
     esac
     # 只读磁盘是镜像源，不能作为写入目标
     [ "$(cat "$d/ro" 2>/dev/null)" = "1" ] && continue
+    # 承载 U 盘镜像源（/mnt/usbN）的整盘是安装介质，绝不能擦除
+    busy=0
+    for mp in $(awk '$2 ~ /^\/mnt\/usb/ {print $1}' /proc/mounts 2>/dev/null); do
+        case "$mp" in
+            /dev/$n|/dev/${n}p[0-9]*|/dev/${n}[0-9]*) busy=1 ;;
+        esac
+    done
+    [ "$busy" = "1" ] && continue
     sz=$(cat "$d/size" 2>/dev/null) || continue
     [ "$sz" -gt 0 ] || continue
     gib=$(( sz * 512 / 1024 / 1024 / 1024 ))
@@ -120,6 +148,15 @@ read TGT <"$CON"
 
 TGT=${TGT#/dev/}
 [ -b "/dev/$TGT" ] || fatal E06 "/dev/$TGT 不是块设备"
+# 列表隐藏不是安全边界：手动输入源盘名也必须拒绝，防止回写安装介质。
+for mp in $(awk '$2 ~ /^\/mnt\/usb/ {print $2}' /proc/mounts 2>/dev/null); do
+    srcdev=$(awk -v m="$mp" '$2 == m { print $1; exit }' /proc/mounts 2>/dev/null)
+    case "$srcdev" in
+        /dev/$TGT|/dev/${TGT}p[0-9]*|/dev/${TGT}[0-9]*)
+            fatal E06 "/dev/$TGT 是正在提供镜像的安装介质，已拒绝写入" ;;
+    esac
+done
+[ "$(cat "/sys/block/$TGT/ro" 2>/dev/null)" = "1" ] && fatal E06 "/dev/$TGT 是只读磁盘"
 TSZ=$(cat "/sys/block/$TGT/size" 2>/dev/null)
 [ -n "$TSZ" ] || fatal E07 "无法读取 /dev/$TGT 容量（可能是分区而非整盘）"
 if [ "$TSZ" -lt "$NEED_SECTORS" ]; then
@@ -129,30 +166,32 @@ fi
 echo
 echo "************************* 警告 *************************"
 echo " /dev/$TGT 上的分区表与全部数据将被永久抹除，且无法恢复。"
-echo " 即将把 $SRCSER 直接复制到 /dev/$TGT。"
+echo " 接下来先显示按源镜像计算的三分区布局，再要求大写 YES。"
 echo "********************************************************"
-printf "确认请输入大写 YES: "
-read ANS <"$CON"
-[ "$ANS" = "YES" ] || fatal E09 "未确认，已取消"
 
-# ---------- 4. 复制写盘 ----------
-msg "开始复制（$(( SRCSZ / 1024 / 1024 )) MiB，可能需要数分钟）..."
-dd if="$SRC" of="/dev/$TGT" bs=4M 2>/dev/null &
-DDPID=$!
-while kill -0 "$DDPID" 2>/dev/null; do
-    sleep 5
-    kill -0 "$DDPID" 2>/dev/null || break
-    WB=$(awk '/^write_bytes/{print $2}' "/proc/$DDPID/io" 2>/dev/null)
-    [ -n "$WB" ] && msg "已写入 $(( WB / 1024 / 1024 )) / $(( SRCSZ / 1024 / 1024 )) MiB"
-done
-wait "$DDPID" || fatal E12 "复制失败（dd 非零退出）"
+# ---------- 4. 调用统一文件化安装核心 ----------
+# shell 只负责选择设备；源 GPT/版本门、比例布局、最终 YES、源盘排除、
+# 格式化、复制、硬链接和 SHA-256 校验均由与 GUI 相同的 Go 实现完成。
+[ -x /bin/installer-gui ] || fatal E12 "缺少 /bin/installer-gui 文件化安装核心"
+msg "正在只读解析源镜像并计算布局..."
+DESHAB_INSTALL_SOURCE="$SRC"
+DESHAB_INSTALL_TARGET="$TGT"
+unset DESHAB_INSTALL_CONFIRM
+export DESHAB_INSTALL_SOURCE DESHAB_INSTALL_TARGET DESHAB_TEXT_CONSOLE
+/bin/installer-gui
+RC=$?
+if [ "$RC" -ne 0 ]; then
+    echo
+    echo "安装核心退出码 $RC；目标盘可能已不可引导。"
+    echo "日志：/tmp/installer-gui.log（可重新运行安装器重试）"
+    fatal "$(printf 'E%02d' "$RC" 2>/dev/null || echo E12)" "文件化安装失败，详见上方 INSTALLER-E##"
+fi
 sync
-msg "复制完成，共 $SRCSZ 字节"
 echo
 echo "=============================================="
-echo " DeshabOS 安装完成（$SRCSER）"
-echo " 请移除安装介质并重启，UEFI 固件会从目标盘引导"
-echo " BOOTX64.EFI -> utsm.elf"
+echo " DeshabOS 文件化安装完成（$SRCSER）"
+echo " 三个分区已复制并校验，首次启动不会扩盘或搬移 WIN。"
+echo " 请移除安装介质并手动重启，UEFI 固件会从目标盘引导"
 echo "=============================================="
-sleep 8
-poweroff -f
+echo " 现在停留诊断 shell；输入 poweroff -f 可关机。"
+exec /bin/sh

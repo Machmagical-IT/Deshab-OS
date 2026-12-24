@@ -232,24 +232,6 @@ static void fill_rect(u32 *fb, i64 x, i64 y, i64 w, i64 h, u32 color) {
     }
 }
 
-/* 首次启动扩盘的进度行。整屏只铺一次，之后只重画文字带。 */
-void firstinit_disk_grow(const struct dkm_kernel_api *api,
-                         const struct dkm_log_api *log,
-                         void (*status)(const char *line));
-static int g_grow_painted;
-static void grow_status(const char *line) {
-    logl(line);
-    if (!fb_a || fb_w < 16 || fb_h < 16 || fb_p < 4) return;
-    u32 *fb = (u32 *)(u64)fb_a;
-    if (!g_grow_painted) {
-        fill_rect(fb, 0, 0, (i64)fb_w, (i64)fb_h, 0xFF1A1A1Eu);
-        fb_text(fb, "Deshab", 48, 48, 0xFFF7FBFFu, 0xFF1A1A1Eu);
-        g_grow_painted = 1;
-    }
-    fill_rect(fb, 40, 80, (i64)fb_w > 80 ? (i64)fb_w - 80 : 0, 28, 0xFF1A1A1Eu);
-    fb_text(fb, line, 48, 84, 0xFFA8B8C8u, 0xFF1A1A1Eu);
-}
-
 static u32 bg_at_y(i64 y) {
     if (fb_h <= 1) return BG_TOP;
     if (y < 0) y = 0;
@@ -1505,9 +1487,6 @@ static void firstinit_persist_userconf(void) {
  * TSC 亦已在 driver_init 校准。 */
 static int firstinit_run(void) {
     logl("[firstinit] run");
-    /* 25GiB 镜像写到更大的盘上时，按 ESP:DATA:WIN 的现有比例扩满物理盘。
-     * 盘与镜像一样大（QEMU）时立刻返回。开中断之前做完，避免和输入抢盘。 */
-    firstinit_disk_grow(g_api, g_log, grow_status);
     if (input_open() != 0) return 0;
     /* P6b：IRQ1/IRQ12 由 session.drv 解屏蔽；此处显式开中断，
      * 按键经 IRQ1 → ps2kbd ring → srv.input.kbd.poll 到达。 */

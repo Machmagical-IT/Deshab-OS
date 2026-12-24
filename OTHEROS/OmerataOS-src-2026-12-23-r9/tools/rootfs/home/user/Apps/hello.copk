@@ -1,0 +1,13 @@
+OMERATAPKG1
+id=hello
+name=Hello World
+version=1.0.0
+author=Omerata
+icon=3
+width=460
+height=320
+button=Say hello
+caps=ui
+body=This app was written in Omerata Dev and installed by AppInstaller.
+sha256=5cb61880ca308eb3a7db2bdb0cb22c89977b42473a654e6b40baebc511d8c5b8
+sig=c5fea290a5c2e95ecad2f79b1c63a09e2eabf511b787bcc0b6125b9bd222d74c

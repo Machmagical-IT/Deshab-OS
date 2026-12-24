@@ -288,6 +288,7 @@ void launch_linux_path(const char *name, const char *disp,
         }
         {
             int scanout_logged = 0;
+            int scanout_drawn = 0;
         for (;;) {
             int aborted = 0;
             u8 sc;
@@ -308,7 +309,8 @@ void launch_linux_path(const char *name, const char *disp,
              * only vCPU (native switch is Esc on the host loop). */
             if (g_lxc_svc->gpu_get_scanout_info &&
                 g_lxc_svc->gpu_get_scanout_info(&si) == 0 &&
-                si.enabled && si.host_vaddr && fb) {
+                si.enabled && si.host_vaddr && fb &&
+                (si.dirty || !scanout_drawn)) {
                 u32 row, copy_w;
                 const u8 *src = (const u8 *)si.host_vaddr;
                 u32 sw = si.width, sh = si.height, stride = si.stride;
@@ -328,6 +330,13 @@ void launch_linux_path(const char *name, const char *disp,
                             while (n--) *dd++ = *ss++;
                         }
                     }
+                    /* 双缓冲：g_fb.fb 是 sprite 缓冲，必须 flip 到真实 fb 才能显示。 */
+                    {
+                        u32 fw = sw > (u32)g_fb.width ? (u32)g_fb.width : sw;
+                        u32 fh = sh > (u32)g_fb.height ? (u32)g_fb.height : sh;
+                        flip_rect(0, 0, (int)fw, (int)fh);
+                    }
+                    scanout_drawn = 1;
                 }
             }
         }

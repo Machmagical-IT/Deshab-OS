@@ -1,0 +1,7 @@
+#!/bin/sh
+# Explicitly execute in the development tree on the Linux guest's data disk.
+set -eu
+root=/tmp/persist/workbench
+[ -x "$root/usr/bin/env" ] || { echo "Developer volume is not mounted" >&2; exit 1; }
+[ "$#" -gt 0 ] || { echo "usage: workbench PROGRAM [ARG ...]" >&2; exit 2; }
+exec /usr/bin/chroot "$root" /usr/bin/env PATH=/usr/bin:/bin "$@"

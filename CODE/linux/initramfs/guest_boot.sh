@@ -58,9 +58,22 @@ if [ -b /dev/vdc ]; then
     # vdc 是 ^has_journal 的 ext4 + metadata_csum：无日志时写事务被打断会让
     # inode 校验和不符，内核随后拒绝该 inode（"iget checksums fail" 的来源）。
     # 每次挂载前 fsck -p：干净盘不动，被打断的盘修好。
-    fsck.ext4 -p /dev/vdc >/tmp/vdc-fsck.log 2>&1
-    if mount -t ext4 /dev/vdc "$PERSIST_MNT" 2>/tmp/vdc-mount.log; then
-        mkdir -p "$PERSIST_MNT/deshab-rw"
+    # Older initrds already mounted this filesystem ro for the desktop overlay.
+    # Never run fsck against a mounted device. Keep that view available to
+    # workbench, and use a tmpfs upper if the legacy mount is not writable.
+    existing=$(awk '$1 == "/dev/vdc" { print $2; exit }' /proc/mounts)
+    if [ -n "$existing" ]; then
+        mount --bind "$existing" "$PERSIST_MNT" 2>/tmp/vdc-mount.log
+    else
+        fsck.ext4 -p /dev/vdc >/tmp/vdc-fsck.log 2>&1
+        fsck_status=$?
+        if [ "$fsck_status" -le 1 ]; then
+            mount -t ext4 /dev/vdc "$PERSIST_MNT" 2>/tmp/vdc-mount.log
+        fi
+    fi
+    if awk -v path="$PERSIST_MNT" '$2 == path { found=1 } END { exit !found }' /proc/mounts &&
+       mkdir -p "$PERSIST_MNT/deshab-rw" &&
+       [ -w "$PERSIST_MNT/deshab-rw" ]; then
         RW_BASE="$PERSIST_MNT/deshab-rw"
         echo "[deshab-rw] persistent upper on /dev/vdc -> $RW_BASE"
         # 持久卷快满时 pacman 会以 "transaction aborted" 收场，且错误信息
@@ -74,7 +87,7 @@ if [ -b /dev/vdc ]; then
             fi
         fi
     else
-        echo "[deshab-rw] WARNING: /dev/vdc mount failed — falling back to tmpfs"
+        echo "[deshab-rw] /dev/vdc unavailable for writes — using a tmpfs upper"
         cat /tmp/vdc-mount.log 2>/dev/null
     fi
 fi
@@ -83,6 +96,12 @@ if [ -z "$RW_BASE" ]; then
     echo "[deshab-rw] WARNING: no persistent volume — installs will not survive reboot"
 fi
 echo "[deshab-rw] RW_BASE=$RW_BASE"
+
+# Workbench volumes carry a separate Arch development tree. Export only its
+# launcher into the guest tmpfs; do not copy libraries into the RAM boot image.
+if [ -x "$PERSIST_MNT/workbench/usr/bin/env" ] && [ -x "$PERSIST_MNT/bin/workbench" ]; then
+    ln -sf "$PERSIST_MNT/bin/workbench" /tmp/workbench
+fi
 
 # ---------- 可写层：/usr /etc /var 各一层 overlay ----------
 # 必须在 /tmp 这个 tmpfs 就绪之后挂（tmpfs 兜底时 upperdir 在 /tmp 下）。

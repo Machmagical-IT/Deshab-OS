@@ -72,6 +72,13 @@ typedef struct {
 #define DKM_BUS_VERSION  1u
 #define DKM_BUS_MAX_SERVICES 128
 #define DKM_BUS_MAX_NAME 48
+#define DKM_BUS_MAX_CALLERS 48
+#define DKM_BUS_MAX_RULES 16
+#define DKM_BUS_RULE_LEN 48
+
+#define DKM_BUS_POLICY_UNKNOWN 0u
+#define DKM_BUS_POLICY_AUDIT   1u
+#define DKM_BUS_POLICY_ENFORCE 2u
 
 #define DKM_BUS_F_KERNEL    1u  /* 内核注册，不可注销 */
 #define DKM_BUS_F_NO_UNLOAD 2u  /* provider 声明 NO_UNLOAD，注销即 BUS-E05 */
@@ -242,6 +249,8 @@ void dkm_log_set_driver(const char *name);
 int dkm_load_builtin(const dkm_builtin_driver *driver);
 void dkm_scan_boot_modules(void);
 void dsm_load_by_manifest(void);
+/* 启动早期运行合法/截断/尾随垃圾 manifest 负向解析；非 0 = 自测行号。 */
+int dsm_manifest_selftest_run(void);
 /* P0（万物互联）：按名加载。dsm_load_named 严格版（depends 校验强制，供
  * kern.dkm.load_by_name 等常规路径）；dsm_load_named_boot 顺序豁免版
  * （唯一合法调用方 = kernel/main.c VMM 路径 pci+ahci 预加载，先于 apic，
@@ -265,6 +274,18 @@ const struct utsm_sched_api *utsm_sched_get_api(void);
 void dkm_bus_init(void);
 const dkm_bus_api *dkm_bus_get_api(void);
 void dkm_bus_set_current_provider(struct dkm_driver_handle *h);
+
+/* 调用者策略：manifest 在 driver_init 前登记，镜像区间用于识别直接调用者。
+ * api_view 是驱动私有的 bus 表，lookup/probe 自动携带 driver_id；返回 0 成功。 */
+int dkm_bus_register_caller(const char *name, const void *image, u64 image_size,
+                           const char *const *rules, u32 rule_count, int trusted);
+const dkm_bus_api *dkm_bus_api_for_caller(const char *name);
+const dkm_kernel_api *dkm_kernel_api_for_caller(const char *name, const dkm_kernel_api *base);
+void dkm_bus_set_policy_mode(u32 mode);
+/* 仅供内核策略自测：直接以 caller 名检查服务授权，不伪造返回地址。 */
+int dkm_bus_selftest_check(const char *caller, const char *service, int probe);
+int dkm_bus_policy_selftest(void);
+
 /* loader 专用：token T 是否已有 "prefix" 或 "prefix.*" 服务注册
  * （stage>=4 provides 校验用，DKM-E45）。命中返回 1。 */
 int dkm_bus_prefix_registered(const char *prefix);
@@ -277,7 +298,25 @@ struct dkm_symbol_scan {
 };
 int dkm_check_elf64(const void *address, u64 size);
 int dkm_scan_symbols(const void *address, u64 size, struct dkm_symbol_scan *out);
+const char *dkm_hash_for_path(const char *path);
+int dkm_driver_hash_verify(const void *address, u64 size, const char *expected_hex);
+int dkm_driver_hash_selftest(void);
 int dkm_load_elf_rel(const void *address, u64 size, const struct dkm_symbol_scan *symbols);
+/* expected_name 非空时必须与 ELF driver_desc->name 完全一致；manifest 路径
+ * 用它防止名称错配/重名继承另一份 allowed_services/trusted 策略。 */
+int dkm_load_elf_rel_named(const void *address, u64 size,
+                           const struct dkm_symbol_scan *symbols,
+                           const char *expected_name);
+int dkm_load_elf_rel_policy_named(const void *address, u64 size,
+                                  const struct dkm_symbol_scan *symbols,
+                                  const char *const *allowed_services, u32 service_count,
+                                  int trusted, const char *expected_sha256,
+                                  const char *expected_name);
+/* manifest 路径加载：expected_sha256 为 64 个十六进制字符，NULL 表示无清单。 */
+int dkm_load_elf_rel_policy(const void *address, u64 size,
+                            const struct dkm_symbol_scan *symbols,
+                            const char *const *allowed_services, u32 service_count,
+                            int trusted, const char *expected_sha256);
 
 extern const dkm_builtin_driver dkm_builtin_console_early;
 

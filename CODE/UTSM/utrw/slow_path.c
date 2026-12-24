@@ -28,17 +28,15 @@
 static int slow_validate_ignoring_epoch(utsm_capability cap, u32 required_rights,
                                         u64 offset, u64 len,
                                         utsm_segment_desc **out_desc) {
-    utsm_segment_desc *desc = utsm_get_segment(cap.segment_slot);
-    if (!desc) return UTSM_ERR_INVALID;
-    if (desc->state != UTSM_SEG_ACTIVE) {
-        return (desc->state == UTSM_SEG_POISONED) ? UTSM_ERR_POISONED : UTSM_ERR_STATE;
+    /* 复用完整身份/表项/权利/边界检查，仅暂时接受 EPOCH 过期。 */
+    utsm_segment_desc *desc = NULL;
+    int st = utsm_cap_validate(cap, required_rights, offset, len, &desc);
+    if (st == UTSM_ERR_EPOCH) {
+        desc = utsm_get_segment(cap.segment_slot);
+        st = desc ? UTSM_OK : UTSM_ERR_INVALID;
     }
-    if (desc->generation != cap.generation) return UTSM_ERR_STALE_CAP;
-    if ((cap.rights & required_rights) != required_rights) return UTSM_ERR_ACCESS;
-    if (offset > desc->cipher_length || len > desc->cipher_length ||
-        offset + len > desc->cipher_length) return UTSM_ERR_BOUNDS;
-    *out_desc = desc;
-    return UTSM_OK;
+    if (st == UTSM_OK && out_desc) *out_desc = desc;
+    return st;
 }
 
 int utsm_slow_path(utsm_capability cap, u32 rights, u64 offset, u64 len,
@@ -67,10 +65,9 @@ int utsm_slow_path(utsm_capability cap, u32 rights, u64 offset, u64 len,
         utsm_segment_desc *desc = NULL;
         int st = slow_validate_ignoring_epoch(cap, rights, offset, len, &desc);
         if (st != UTSM_OK) return st;
-        if (out_cap) {
-            *out_cap = cap;
-            out_cap->epoch = (u32)desc->key_epoch;
-        }
+        if (!out_cap) return UTSM_ERR_INVALID;
+        st = utsm_cap_refresh_epoch(cap, out_cap);
+        if (st != UTSM_OK) return st;
         log_warn("[UTRW] slow: EPOCH expired -> cap refreshed (retry)");
         return UTSM_OK;
     }

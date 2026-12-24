@@ -75,7 +75,7 @@ static void zt5_vmcs_setup_host_state(void) {
         u64 *tss_desc = (u64 *)(gdtr.base + (tr_sel & 0xFFF8));
         u64 low = tss_desc[0], high = tss_desc[1];
         u64 tr_base = (low >> 16) & 0xFFFFFF;
-        tr_base |= ((low >> 32) & 0xFF) << 24;
+        tr_base |= ((low >> 56) & 0xFF) << 24;
         tr_base |= (high & 0xFFFFFFFF) << 32;
         vmx_vmcs_write(VMCS_HOST_TR_SELECTOR, tr_sel);
         vmx_vmcs_write(VMCS_HOST_TR_BASE, tr_base);

@@ -44,15 +44,39 @@ if [[ ! -f "$IMG" ]]; then
     exit 1
 fi
 
+# Bring the existing WSLg QEMU window back (it may be minimized or hidden).
+restore_existing_qemu_window() {
+    local ps_win="/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+    local helper="$SCRIPT_DIR/show_qemu_window.ps1"
+    [[ -x "$ps_win" && -f "$helper" ]] || return 1
+    local win_helper
+    win_helper="$(wslpath -w "$helper" 2>/dev/null)" || return 1
+    "$ps_win" -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+        -File "$win_helper" >/dev/null 2>&1
+}
+
 # Same image must not be opened by two VMs: the launcher uses file.locking=off,
 # so concurrent QEMU instances would corrupt each other's writes.
 if pgrep -f qemu-system-x86_64 >/dev/null 2>&1 && \
    pgrep -af qemu-system-x86_64 2>/dev/null | grep -Fq -- "file=$IMG"; then
-    echo "[qemu] Already running with this image:"
-    echo "[qemu]   $IMG"
-    echo "[qemu] Reusing the existing instance (close its window to restart)."
-    # 0 = 不用再启动；run_qemu.bat 的自动聚焦会把已有窗口拉到前台
-    exit 0
+    if restore_existing_qemu_window; then
+        echo "[qemu] Existing QEMU window restored to foreground."
+        echo "[qemu]   $IMG"
+        exit 0
+    fi
+    # WSLg can leave the QEMU process alive after its msrdc window was closed;
+    # such an invisible zombie would block every future launch. Kill only the
+    # stale instances bound to this image, then continue starting a new VM.
+    echo "[qemu] Stale QEMU instance without a window; restarting it."
+    while IFS= read -r stale_pid; do
+        [[ -n "$stale_pid" ]] || continue
+        kill "$stale_pid" 2>/dev/null || true
+    done < <(for p in $(pgrep -f '^/usr/bin/qemu-system-x86_64' 2>/dev/null || true); do
+        if tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -Fq -- "file=$IMG"; then
+            echo "$p"
+        fi
+    done)
+    sleep 1
 fi
 
 # Locate qemu-system-x86_64
@@ -69,29 +93,43 @@ if [[ -z "$QEMU" ]]; then
     exit 1
 fi
 
-# Locate OVMF firmware
-OVMF=""
-for p in \
-    /usr/share/OVMF/OVMF_CODE_4M.fd \
-    /usr/share/OVMF/OVMF_CODE.fd \
-    /usr/share/edk2/ovmf/OVMF_CODE.fd \
-    /usr/share/ovmf/OVMF.fd \
-    /usr/share/qemu/OVMF.fd \
-    /usr/share/qemu-efi/QEMU_UEFI_CODE.fd ; do
-    if [[ -f "$p" ]]; then OVMF="$p"; break; fi
-done
+# Locate OVMF firmware. QEMU_OVMF=/path/to/CODE.fd takes precedence.
+OVMF="${QEMU_OVMF:-}"
 if [[ -z "$OVMF" ]]; then
-    echo "[qemu] OVMF firmware was not found."
+    for p in \
+        /usr/share/OVMF/OVMF_CODE_4M.fd \
+        /usr/share/OVMF/OVMF_CODE.fd \
+        /usr/share/edk2/ovmf/OVMF_CODE.fd \
+        /usr/share/ovmf/OVMF.fd \
+        /usr/share/qemu/OVMF.fd \
+        /usr/share/qemu-efi/QEMU_UEFI_CODE.fd \
+        "$SCRIPT_DIR/../edk2-x86_64-code.fd" \
+        "$SCRIPT_DIR/edk2-x86_64-code.fd" ; do
+        if [[ -f "$p" ]]; then OVMF="$p"; break; fi
+    done
+fi
+if [[ -z "$OVMF" || ! -f "$OVMF" ]]; then
+    echo "[qemu] OVMF firmware was not found: ${OVMF:-<unset>}"
     echo "[qemu] Install ovmf: apt install ovmf (Debian/Ubuntu) or pacman -S edk2-ovmf (Arch)."
+    echo "[qemu] Or set QEMU_OVMF=/path/to/OVMF_CODE.fd"
     exit 1
 fi
 
 # 4M OVMF requires a writable NVRAM vars file; derive it from the CODE image
 # name and copy to a scratch location so the pristine firmware image is untouched.
-OVMF_VARS_SRC="$(dirname "$OVMF")/$(basename "$OVMF" | sed 's/CODE/VARS/')"
+OVMF_VARS_SRC="${QEMU_OVMF_VARS:-}"
+if [[ -z "$OVMF_VARS_SRC" && "$(basename "$OVMF")" == *CODE* ]]; then
+    candidate="$(dirname "$OVMF")/$(basename "$OVMF" | sed 's/CODE/VARS/')"
+    if [[ -f "$candidate" ]]; then OVMF_VARS_SRC="$candidate"; fi
+fi
 OVMF_VARS=""
-if [[ -f "$OVMF_VARS_SRC" ]]; then
-    OVMF_VARS="${SCRIPT_DIR}/../.build_tmp/ovmf_vars.fd"
+if [[ -n "$OVMF_VARS_SRC" ]]; then
+    if [[ ! -f "$OVMF_VARS_SRC" ]]; then
+        echo "[qemu] OVMF vars not found: $OVMF_VARS_SRC" >&2
+        exit 1
+    fi
+    OVMF_VARS="${QEMU_OVMF_VARS_OUT:-${SCRIPT_DIR}/../.build_tmp/ovmf_vars.fd}"
+    mkdir -p "$(dirname "$OVMF_VARS")"
     cp -f "$OVMF_VARS_SRC" "$OVMF_VARS"
 fi
 
@@ -195,14 +233,14 @@ fi
 NVME_OPTS=""
 if [[ -f "$NVME_IMG" ]]; then
     echo "[qemu] NVMe:  $NVME_IMG"
-    NVME_OPTS="-drive if=none,id=nvme0,file=$NVME_IMG,format=raw -device nvme,drive=nvme0,serial=deadbeef"
+    NVME_OPTS="-drive if=none,id=nvme0,file=$NVME_IMG,format=raw,file.locking=off -device nvme,drive=nvme0,serial=deadbeef"
 fi
 
 # Optional USB xHCI test disk
 USB_OPTS=""
 if [[ -f "$USB_IMG" ]]; then
     echo "[qemu] USB:   $USB_IMG"
-    USB_OPTS="-device qemu-xhci,id=xhci0 -drive id=usb0,if=none,file=$USB_IMG,format=raw -device usb-storage,bus=xhci0.0,drive=usb0"
+    USB_OPTS="-device qemu-xhci,id=xhci0 -drive id=usb0,if=none,file=$USB_IMG,format=raw,file.locking=off -device usb-storage,bus=xhci0.0,drive=usb0"
 fi
 
 # Optional SATA FAT32 sidecar (AHCI test). Never attach it on the same
@@ -211,7 +249,7 @@ fi
 # hid ESP DSK when it was the first FAT32 block device.
 if [[ -f "$SATA_IMG" && "$(readlink -f "$SATA_IMG" 2>/dev/null || echo "$SATA_IMG")" != "$(readlink -f "$IMG" 2>/dev/null || echo "$IMG")" ]]; then
     echo "[qemu] SATA sidecar: $SATA_IMG (ide.1)"
-    SATA_OPTS="-drive id=sata0,format=raw,file=$SATA_IMG,if=none -device ide-hd,drive=sata0,bus=ide.1"
+    SATA_OPTS="-drive id=sata0,format=raw,file=$SATA_IMG,file.locking=off,if=none -device ide-hd,drive=sata0,bus=ide.1"
 else
     echo "[qemu] no extra SATA sidecar (boot disk is AHCI)"
     SATA_OPTS=""

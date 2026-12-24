@@ -1,4 +1,4 @@
-﻿# Deshab Kernel Configuration — ne 变体（build/configs/ne/FUCK）
+# Deshab Kernel Configuration — ne 变体（build/configs/ne/FUCK）
 # build.ps1 -Variant ne 打包前注入 SYSTEM/system/deshab64/FUCK
 # NE 版（No-panic Edition）：release 同款真机选项 + 登录路径，
 # 唯一差异是 [panic] mode=fallback —— panic 点只记串口坐标后走备用路径，
@@ -115,8 +115,8 @@ require_net_wired=0
 require_net_wlan=0
 # VMX 为 guest 能力，真机不强制
 require_vmm_vmx=0
-# DRR-E31 Phase 9
-require_drr_real_mac=0
+# 页 MAC/mac_root 已接入 root-keyed BLAKE2b（页条目为 64 位截断）
+require_drr_real_mac=1
 # PKG-E10
 require_pkg=0
 # BRAND-E10
@@ -133,6 +133,13 @@ require_virtio_net=0
 [security]
 allow_insecure_bypass=0
 allow_legacy_userconf=0
+enforce_driver_services=1
+require_driver_hashes=1
+
+[guest]
+file_policy=enforce
+file_write=0
+# read_file1=INITRD.CPIO
 
 [dsk]
 show_logo=1

@@ -260,6 +260,30 @@ int dkm_scan_symbols(const void *address, u64 size, struct dkm_symbol_scan *out)
 }
 
 int dkm_load_elf_rel(const void *address, u64 size, const struct dkm_symbol_scan *symbols) {
+    return dkm_load_elf_rel_policy_named(address, size, symbols, 0, 0, 1, 0, 0);
+}
+
+int dkm_load_elf_rel_named(const void *address, u64 size,
+                           const struct dkm_symbol_scan *symbols,
+                           const char *expected_name) {
+    return dkm_load_elf_rel_policy_named(address, size, symbols, 0, 0, 1, 0,
+                                         expected_name);
+}
+
+int dkm_load_elf_rel_policy(const void *address, u64 size,
+                            const struct dkm_symbol_scan *symbols,
+                            const char *const *allowed_services, u32 service_count,
+                            int trusted, const char *expected_sha256) {
+    return dkm_load_elf_rel_policy_named(address, size, symbols, allowed_services,
+                                         service_count, trusted, expected_sha256, 0);
+}
+
+int dkm_load_elf_rel_policy_named(const void *address, u64 size,
+                                  const struct dkm_symbol_scan *symbols,
+                                  const char *const *allowed_services, u32 service_count,
+                                  int trusted, const char *expected_sha256,
+                                  const char *expected_name) {
+    if (dkm_driver_hash_verify(address, size, expected_sha256) != 0) return -1;
     const elf64_ehdr *ehdr = (const elf64_ehdr *)address;
     const elf64_shdr *sections = (const elf64_shdr *)((const u8 *)address + ehdr->shoff);
     u64 image_offset[64];
@@ -404,6 +428,21 @@ int dkm_load_elf_rel(const void *address, u64 size, const struct dkm_symbol_scan
     log_hex64("[DKM] name ptr=", (u64)desc->name);
     log_info(desc->name);
 
+    if (expected_name && expected_name[0]) {
+        usize ni = 0;
+        while (expected_name[ni] && desc->name && desc->name[ni] &&
+               expected_name[ni] == desc->name[ni]) ni++;
+        if (expected_name[ni] || !desc->name || desc->name[ni]) {
+            log_error("[DKM] manifest/ELF driver name mismatch: ");
+            log_info(expected_name);
+            log_error("[DKM] ELF driver_desc name: ");
+            log_info(desc->name ? desc->name : "(null)");
+            panic_full("BUS-E10 DRIVER IDENTITY MISMATCH",
+                       "dkm: manifest name must equal ELF driver_desc->name before init", 0);
+            return -1;
+        }
+    }
+
     dkm_driver_init_fn init = (dkm_driver_init_fn)(image + image_offset[init_sym->shndx] + init_sym->value);
 
     dkm_driver_handle handle;
@@ -413,9 +452,20 @@ int dkm_load_elf_rel(const void *address, u64 size, const struct dkm_symbol_scan
     handle.load_stage = desc->stage;
     handle.flags = desc->flags;
 
+    int caller_rc = dkm_bus_register_caller(desc->name, image, total_size,
+                                            allowed_services, service_count, trusted);
+    if (caller_rc < 0) {
+        log_hex64("[DKM] caller registration rc=", (u64)(i64)caller_rc);
+        panic_full("BUS-E09 CALLER REGISTRATION FAILED",
+                   "dkm: duplicate/invalid caller or table full; refusing to load driver", 0);
+        return -1;
+    }
+    const dkm_kernel_api *caller_api =
+        dkm_kernel_api_for_caller(desc->name, dkm_get_kernel_api());
+
     dkm_log_set_driver(desc->name);           /* D4: 驱动自己的颜色 */
     dkm_bus_set_current_provider(&handle);    /* D6: 总线 provider 上下文 */
-    int result = init(dkm_get_kernel_api(), &handle);
+    int result = init(caller_api, &handle);
     dkm_bus_set_current_provider(0);
     dkm_log_set_driver(0);
     handle.init_status = result;

@@ -22,7 +22,8 @@ enum {
     GUEST_PHASE_DAEMON,    /* guest 用户态/daemon 就绪 */
     GUEST_PHASE_POST,      /* lib 同步 / VSCode 安装 */
     GUEST_PHASE_READY,
-    GUEST_PHASE_FAILED
+    GUEST_PHASE_FAILED,
+    GUEST_PHASE_STOPPED    /* VM returned to host; not an agent handshake */
 };
 
 typedef struct {

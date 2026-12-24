@@ -61,7 +61,7 @@ void *virtio_gpa_to_host(u64 gpa) {
         u64 page = gpa & ~(EPT_PAGE_SIZE - 1);
         static u32 demand_logs;
         dkm_dma_buffer buf;
-        if (dma_alloc_pages(1, EPT_PAGE_SIZE, 0, &buf) == 0 &&
+        if (dma_alloc_guest_pages(1, EPT_PAGE_SIZE, &buf) == 0 &&
             ept_map_range(page, buf.phys, EPT_PAGE_SIZE, EPT_RWX) == 0) {
             hpa = buf.phys + (gpa & (EPT_PAGE_SIZE - 1));
             if (demand_logs < 8) {

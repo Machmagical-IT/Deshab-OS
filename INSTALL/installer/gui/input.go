@@ -90,7 +90,9 @@ func (in *Input) scan() {
 		in.mu.Lock()
 		in.opened[p] = true
 		in.devices++
+		count := in.devices
 		in.mu.Unlock()
+		logf("输入设备已打开 %s count=%d", p, count)
 		go in.readLoop(p, f)
 	}
 }
@@ -151,6 +153,9 @@ func (in *Input) handleKey(code uint16, val int32) {
 	down := val == 1 || val == 2
 	if val == 0 {
 		down = false
+	}
+	if code == 28 || code == 1 || code == 103 || code == 108 {
+		logf("输入按键 code=%d value=%d down=%v", code, val, down)
 	}
 	r, isRune := keyRune(code, in.shiftNow())
 	in.emit(Event{Kind: evKey, Code: code, Down: down, Rune: r})

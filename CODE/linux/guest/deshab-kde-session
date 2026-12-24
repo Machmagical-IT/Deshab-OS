@@ -526,7 +526,8 @@ fi
 if [ ! -S /tmp/.X11-unix/X0 ]; then
     mkdir -p /tmp/.X11-unix /etc/X11
     chmod 1777 /tmp /tmp/.X11-unix
-    if command -v Xorg >/dev/null 2>&1; then
+    if [ -x /usr/local/lib/xorg-libs/Xorg.good ] || [ -x /usr/lib/Xorg ] || \
+       command -v Xorg >/dev/null 2>&1; then
         mkdir -p /etc/X11 /tmp /tmp/deshab-xorg-empty
         cat > /tmp/deshab-xorg.conf <<'XORG_EOF'
 Section "Files"
@@ -568,7 +569,7 @@ XORG_EOF
         # The wrap exits immediately in this guest. Run the real server.
         # persist /usr/lib/Xorg is 2.6MB but its ELF header is smashed
         # (e_entry=0, 14KB .text). Bind the known-good Arch binary from vdb.
-        if [ -x /usr/local/lib/Xorg.good ]; then
+        if [ -x /usr/local/lib/Xorg.good ] && [ -e /usr/lib/Xorg ]; then
             if [ -x /usr/local/bin/utsm_bindmount ]; then
                 /usr/local/bin/utsm_bindmount bind /usr/local/lib/Xorg.good \
                     /usr/lib/Xorg >/tmp/xorg.bind 2>&1 || \
@@ -578,7 +579,12 @@ XORG_EOF
             fi
             log "using Xorg.good over /usr/lib/Xorg"
         fi
-        if [ -x /usr/lib/Xorg ]; then
+        # vdb overlay 里的 Xorg.good 不依赖 persist 是否安装了 xorg-server。
+        if [ -x /usr/local/lib/xorg-libs/Xorg.good ]; then
+            XORG_BIN=/usr/local/lib/xorg-libs/Xorg.good
+        elif [ -x /usr/local/lib/Xorg.good ]; then
+            XORG_BIN=/usr/local/lib/Xorg.good
+        elif [ -x /usr/lib/Xorg ]; then
             XORG_BIN=/usr/lib/Xorg
         elif [ -x /usr/lib/xorg/Xorg ]; then
             XORG_BIN=/usr/lib/xorg/Xorg
@@ -586,7 +592,7 @@ XORG_EOF
             XORG_BIN="$(command -v Xorg)"
         fi
         log "Xorg bin=$XORG_BIN"
-        log "drivers=$(ls /usr/lib/xorg/modules/drivers 2>/dev/null | tr '\n' ' ')"
+        log "drivers=$(ls /usr/local/lib/xorg/modules/drivers /usr/lib/xorg/modules/drivers 2>/dev/null | tr '\n' ' ')"
         rm -f /tmp/.X0-lock /tmp/.X11-unix/X0 /tmp/Xorg.0.log /tmp/xorg.er
         # vdb ld.so + persist Xorg SIGSEGVs at Xorg+0 (error 15).
         # Bash is already loaded; drop the vdb interpreter bind so Xorg's
@@ -727,6 +733,7 @@ log "starting Plasma as $SESSION_USER via $PLASMA_BIN DISPLAY=:0"
 log "dbus=$DBUS_LAUNCH runuser=/usr/bin/runuser"
 echo 1 >/proc/sys/kernel/print-fatal-signals 2>/dev/null || true
 set +e
+PLASMA_JOB=""
 if [ -x /usr/bin/runuser ]; then
     if [ "$DBUS_LAUNCH" = "/usr/lib/plasma-dbus-run-session-if-needed" ]; then
         /usr/bin/runuser --user "$SESSION_USER" -- /usr/bin/env \
@@ -744,9 +751,9 @@ if [ -x /usr/bin/runuser ]; then
             QT_QPA_PLATFORM=xcb \
             LIBSEAT_BACKEND=seatd \
             LD_LIBRARY_PATH="$LD_LIBRARY_PATH" \
-            LD_DEBUG=files \
             PATH="$PATH" \
-            "$DBUS_LAUNCH" -- "$PLASMA_BIN" >>/tmp/deshab-plasma.err 2>&1
+            "$DBUS_LAUNCH" -- "$PLASMA_BIN" >>/tmp/deshab-plasma.err 2>&1 &
+        PLASMA_JOB=$!
     else
         /usr/bin/runuser --user "$SESSION_USER" -- /usr/bin/env \
             -u DBUS_SESSION_BUS_ADDRESS \
@@ -763,9 +770,9 @@ if [ -x /usr/bin/runuser ]; then
             QT_QPA_PLATFORM=xcb \
             LIBSEAT_BACKEND=seatd \
             LD_LIBRARY_PATH="$LD_LIBRARY_PATH" \
-            LD_DEBUG=files \
             PATH="$PATH" \
-            "$DBUS_LAUNCH" -- "$PLASMA_BIN" >>/tmp/deshab-plasma.err 2>&1
+            "$DBUS_LAUNCH" -- "$PLASMA_BIN" >>/tmp/deshab-plasma.err 2>&1 &
+        PLASMA_JOB=$!
     fi
 else
     log "runuser missing; starting Plasma as root so scanout can proceed"
@@ -781,9 +788,9 @@ else
             QT_QPA_PLATFORM=xcb \
             LIBSEAT_BACKEND=seatd \
             LD_LIBRARY_PATH="$LD_LIBRARY_PATH" \
-            LD_DEBUG=files \
             PATH="$PATH" \
-            "$DBUS_LAUNCH" -- "$PLASMA_BIN" >>/tmp/deshab-plasma.err 2>&1
+            "$DBUS_LAUNCH" -- "$PLASMA_BIN" >>/tmp/deshab-plasma.err 2>&1 &
+        PLASMA_JOB=$!
     else
         /usr/bin/env \
             -u DBUS_SESSION_BUS_ADDRESS \
@@ -796,12 +803,55 @@ else
             QT_QPA_PLATFORM=xcb \
             LIBSEAT_BACKEND=seatd \
             LD_LIBRARY_PATH="$LD_LIBRARY_PATH" \
-            LD_DEBUG=files \
             PATH="$PATH" \
-            "$DBUS_LAUNCH" -- "$PLASMA_BIN" >>/tmp/deshab-plasma.err 2>&1
+            "$DBUS_LAUNCH" -- "$PLASMA_BIN" >>/tmp/deshab-plasma.err 2>&1 &
+        PLASMA_JOB=$!
     fi
 fi
-status=$?
+if [ -n "$PLASMA_JOB" ]; then
+    log "plasma job pid=$PLASMA_JOB"
+    _msleep() {
+        if [ -x /usr/local/bin/utsm_bindmount ]; then
+            /usr/local/bin/utsm_bindmount msleep "$1" 2>/dev/null && return 0
+        fi
+        sleep $(( $1 / 1000 ))
+    }
+    _plasma_i=0
+    while [ "$_plasma_i" -lt 19 ]; do
+        _msleep 5000
+        _plasma_i=$((_plasma_i + 1))
+        if ! kill -0 "$PLASMA_JOB" 2>/dev/null; then
+            log "plasma job exited before poll $_plasma_i"
+            break
+        fi
+        _fp=""
+        read -r -d '' _fp < /tmp/deshab-plasma.err 2>/dev/null || true
+        log "plasma[${_plasma_i}] alive err_chars=${#_fp}"
+        for _p in /proc/[0-9]*; do
+            read -r _c < "$_p/comm" 2>/dev/null || continue
+            case "$_c" in
+                kworker*|rcu*|ksoftirqd*|migration*|kcompactd*|khugepaged|kswapd*|oom_reaper|pool_workqueue*|irq/*|cpuhp/*|kthreadd|ksmd|watchdog*|idle_inject*|kdevtmpfs|writeback|netns|crypto|scsi_eh*) continue;;
+            esac
+            read -r _line < "$_p/stat" 2>/dev/null || continue
+            _after="${_line##*) }"
+            _st="${_after%% *}"
+            read -r _wh < "$_p/wchan" 2>/dev/null || _wh="?"
+            _raw=$(< "$_p/cmdline") 2>/dev/null || _raw=""
+            _cmd="${_raw//$'\0'/ }"
+            log "proc pid=${_p#/proc/} state=$_st wchan=$_wh comm=$_c cmd=${_cmd:0:70}"
+        done
+        if [ "$_plasma_i" = "1" ] || [ "$_plasma_i" = "2" ] || [ "$_plasma_i" = "3" ]; then
+            _tail="${_fp: -400}"
+            while IFS= read -r _l; do
+                log "plasma-err:$_l"
+            done <<< "$_tail"
+        fi
+    done
+    wait "$PLASMA_JOB"
+    status=$?
+else
+    status=$?
+fi
 set -e
 if [ "$status" -ne 0 ]; then
     log "Plasma failed with status $status sig=$((status > 128 ? status - 128 : 0))"

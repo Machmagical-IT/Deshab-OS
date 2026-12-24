@@ -14,8 +14,8 @@
 #
 # 整盘固定 DESHAB_IMAGE_SIZE_GIB（默认 25GiB），三个分区在这张盘里切开：
 #   p1 ESP 7GiB，p2 DATA 3GiB，p3 拿走剩下的空间（约 15GiB）。
-# 内容放不进就终止，不把盘子撑大。镜像写到更大的盘上时，首次启动的
-# firstinit 按这三个分区的现有比例把 GPT 和文件系统一起扩满物理盘。
+# 内容放不进就终止，不把盘子撑大。25GiB 只是构建镜像布局；安装器在安装时
+# 按源三分区比例分区并复制文件，首次启动不扩盘、不搬移分区或文件系统。
 #
 # 跨分区“同一份内容出现在两处”的关系写在 SYSTEM/LINKS.CNF（符号链接表）。
 # 源树里只保留一份真实内容；打包器读表后在目标分区把该内容落实为硬链接
@@ -36,6 +36,7 @@ if [[ $# -ne 2 ]]; then
 fi
 
 SYSTEM="$(cd "$1" && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT="$2"
 OUT_DIR="$(cd "$(dirname "$OUT")" && pwd)"
 OUT="$OUT_DIR/$(basename "$OUT")"
@@ -242,8 +243,9 @@ esp_content_total=$((esp_content + esp_link_bytes))
 data_content_total=$((data_content + data_link_bytes))
 win_content_total=$((win_content + win_link_bytes))
 
-# --- 分区容量：整盘固定，切给三个分区 ------------------------------------
+# --- 分区容量：25GiB 构建镜像内固定切分 ----------------------------------
 # 默认 25GiB 整盘：p1 7GiB、p2 3GiB，p3 拿走剩下的（含 GPT 前后各 1MiB）。
+# 这只是构建镜像布局；安装器在安装时按源三分区比例分区，首次启动不扩盘。
 # 内容放不进自己的切片就终止。不把整盘撑过 IMAGE_SIZE_GIB。
 MIB=$((1024 * 1024))
 SECTOR=512
@@ -434,12 +436,13 @@ fi
 # 正好 16 项，根目录链又只有单簇 —— 于是首次启动写 USER.CONF 时必然
 # 拿到 "no free dir entry"（-4）→ FS-E02 panic，系统进不去。
 #
-# 现在分区固定 7GiB（镜像内的切片；实机首次启动再按比例扩张），簇数的
-# 量级和当年 256MiB 完全不同，两个历史坑都不会再出现，但有一条硬约束：
+# 构建镜像的 ESP 切片固定 7GiB；安装器在安装时按源三分区比例分区，首次启动
+# 不扩盘。簇数的量级和当年 256MiB 完全不同，两个历史坑都不会再出现，但有一条
+# 硬约束：
 #
 #   DKM fat32.drv 的 g_fat32_cluster 是 64KiB（FAT32 每簇扇区数的上限）。
 #   mkfs 在 12G 上自动选 spc=16（8KiB），32G 上选 spc=32（16KiB），
-#   64G 以上会到 32KiB/64KiB。镜像仍固定 2KiB；firstinit 扩到更大盘时再加大簇。
+#   64G 以上会到 32KiB/64KiB。本镜像固定 2KiB 簇，首次启动不再调整簇大小。
 #
 # 12GiB 各档实测（-s 4 / auto / 64）：
 #   -s 4   2KiB/簇  6266957 簇  FAT 24482KiB  根目录 64 项/簇
@@ -448,15 +451,14 @@ fi
 #
 # 固定 -s 4 的理由：簇最小 → 浪费最少（ESP 装的是零散小文件），根目录 64 项/簇
 # 仍有余量，且 2KiB 远低于 64KiB 缓冲上限。7GiB 上两份 FAT 大约 28MiB。
-# firstinit 在簇号要超出 28 位时把簇成倍加大（最大 64KiB）。FAT32 总扇区
-# 字段是 32 位，卷本身最大 2TiB。
+# 首次启动不再扩大簇；FAT32 总扇区字段是 32 位，卷本身最大 2TiB。
 #
 # 注意：ESP 总扇区数 = 7GiB/512 = 14680064，远小于 u32 上限，扇区号运算安全。
 mkfs.vfat -F 32 -s 4 -n DESHABBOOT "$p1" >/dev/null
 # ext4 读写驱动支持范围：4K block / 256B inode / extent 树，
 # 不支持 journal、metadata_csum、64bit（遇到即 panic EXT4-E2x）。
-# resize_inode 是 compat 特性，驱动忽略它。有预留块时 firstinit 直接往里写
-# GDT；预留不够时把挡住的块搬到空闲区。没有 64bit，块数到 2^32 为止。
+# resize_inode 是 compat 特性，驱动忽略它。首次启动不写 GDT、不搬移块。
+# 没有 64bit，块数到 2^32 为止。
 mkfs.ext4 -F -q -L DESHAB -U "$EXT4_UUID" -m 1 \
     -b 4096 -I 256 -O ^has_journal,^metadata_csum,^64bit,resize_inode "$p2"
 # p3 永远创建。有 Windows WIM 时它是 Guest 系统卷；否则是 SYSTEM/WIN 的
@@ -468,7 +470,13 @@ blkid "$p1" "$p2" "$p3" || true
 
 mount "$p1" "$MNT_ESP"
 mount "$p2" "$MNT_DATA"
-mount -t ntfs3 "$p3" "$MNT_WIN" 2>/dev/null || mount -t ntfs-3g "$p3" "$MNT_WIN"
+# ntfs3（内核态）优先；回退 ntfs-3g 时加 big_writes，否则 FUSE 把写切成 4KB
+# 碎片（实测 4~9MB/s 瓶颈），加上后单笔可达 128KB。
+if ! mount -t ntfs3 "$p3" "$MNT_WIN" 2>/dev/null; then
+    echo "[pack] WARNING: ntfs3 unavailable (kernel lacks CONFIG_NTFS3_FS), falling back to ntfs-3g (slow)"
+    mount -t ntfs-3g -o big_writes "$p3" "$MNT_WIN"
+fi
+echo "[pack] p3 mount fstype=$(findmnt -no FSTYPE "$MNT_WIN" 2>/dev/null || echo unknown)"
 
 # ---- p1 FAT32 ESP：SYSTEM/ESP 原样 --------------------------------------
 # 9p 上大文件吞吐约 93MB/s，但逐文件 stat（rsync 的 -t/-l 需要）代价高，
@@ -477,6 +485,29 @@ mount -t ntfs3 "$p3" "$MNT_WIN" 2>/dev/null || mount -t ntfs-3g "$p3" "$MNT_WIN"
 # 只在大文件传输上付出线性代价。
 echo "[pack] copying p1 FAT32 ESP <- SYSTEM/ESP"
 cp -r "$ESP_SRC"/. "$MNT_ESP"/
+
+# 文件级安装清单：安装器按源三分区比例分区并复制文件，首次启动不再扩盘。
+install -d "$MNT_ESP/SYSTEM/DESHAB64"
+FIRSTINIT_DRV="$MNT_ESP/driver/session/firstinit.drv"
+FIRSTINIT_LOCK="$REPO_ROOT/INSTALL/installer/gui/firstinit_lock.go"
+[ -f "$FIRSTINIT_DRV" ] || { echo "[pack] ERROR: firstinit.drv missing from ESP" >&2; exit 2; }
+[ -f "$FIRSTINIT_LOCK" ] || { echo "[pack] ERROR: firstinit hash lock missing" >&2; exit 2; }
+firstinit_actual="$(sha256sum "$FIRSTINIT_DRV" | awk '{print $1}')"
+firstinit_locked="$(sed -n 's/^const approvedFirstInitSHA256 = "\([0-9a-f]\{64\}\)"/\1/p' "$FIRSTINIT_LOCK" | head -n1)"
+[ -n "$firstinit_locked" ] || { echo "[pack] ERROR: cannot parse firstinit hash lock" >&2; exit 2; }
+if [[ "$firstinit_actual" != "$firstinit_locked" ]]; then
+    echo "[pack] ERROR: firstinit.drv SHA-256 $firstinit_actual != approved lock $firstinit_locked" >&2
+    echo "[pack] Refusing to label an unreviewed FirstInit as firstinit_disk_grow=0" >&2
+    exit 2
+fi
+printf '%s\n' \
+    '# Deshab file-based provisioning manifest' \
+    'format=1' \
+    'provisioning=file-copy' \
+    'firstinit_disk_grow=0' \
+    "firstinit_sha256=$firstinit_actual" \
+    'ext4_uuid=64657368-6162-4000-8000-000000000002' \
+    > "$MNT_ESP/SYSTEM/DESHAB64/INSTALLER.CNF"
 
 # limine.conf 的 Linux 兼容层 module_path 段必须与 SYSTEM/ESP/boot/ 的实际产物一致。
 # CODE/linux/build.sh 建完 Linux 内核会自动取消那几行注释，但没有任何地方会关回去；

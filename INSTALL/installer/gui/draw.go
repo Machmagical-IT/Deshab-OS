@@ -171,7 +171,7 @@ func (a *App) drawSource(c Rect) {
 func (a *App) drawDisk(c Rect) {
 	a.panel(c)
 	a.sectionTitle(c, txtDiskTitle, colText)
-	a.text(c.X+32, c.Y+76, fmt.Sprintf(txtDiskNeedFmt, fmtBytes(a.needBytes())), colDim, 1)
+	a.text(c.X+32, c.Y+76, txtDiskNeed, colDim, 1)
 
 	hdrY := c.Y + 112
 	a.text(c.X+44, hdrY, txtDiskName, colDim, 1)
@@ -204,10 +204,6 @@ func (a *App) drawDisk(c Rect) {
 			model := d.Model
 			if d.Removable {
 				model += "  (" + txtRemovable + ")"
-			}
-			tooSmall := d.Size < a.needBytes()
-			if tooSmall {
-				model += "  " + txtDiskTooSmall
 			}
 			a.text(r.X+324, txtY, model, colDim, 1)
 			a.addHit(r, fmt.Sprintf("sel:%d", i))
@@ -245,12 +241,19 @@ func (a *App) drawConfirm(c Rect) {
 			target += "   " + d.Model
 		}
 	}
-	a.roundRect(Rect{c.X + 32, y + 6, c.W - 64, 76}, 8, colInputBG)
-	a.text(c.X+48, y+18, txtFrom+":", colDim, 1)
-	a.text(c.X+48+TextWidth(txtFrom+":", 1)+16, y+18, src, colText, 1)
-	a.text(c.X+48, y+48, txtTo+":", colDim, 1)
-	a.text(c.X+48+TextWidth(txtTo+":", 1)+16, y+48, target, colWarn, 1)
-	y += 112
+	a.roundRect(Rect{c.X + 32, y + 6, c.W - 64, 126}, 8, colInputBG)
+	a.text(c.X+48, y+16, txtFrom+":", colDim, 1)
+	a.text(c.X+48+TextWidth(txtFrom+":", 1)+16, y+16, src, colText, 1)
+	a.text(c.X+48, y+44, txtTo+":", colDim, 1)
+	a.text(c.X+48+TextWidth(txtTo+":", 1)+16, y+44, target, colWarn, 1)
+	if a.targetLayout != nil {
+		for i, role := range []partRole{roleESP, roleData, roleWin} {
+			p := a.targetLayout.Parts[role]
+			line := fmt.Sprintf("%s  %s", p.Name, fmtBytes(int64(p.Sectors*512)))
+			a.text(c.X+48+i*300, y+82, line, colText, 1)
+		}
+	}
+	y += 162
 
 	a.text(c.X+32, y, txtConfirmType, colText, 1)
 	box := Rect{c.X + 32 + TextWidth(txtConfirmType, 1) + 16, y - 12, 220, 44}
@@ -276,13 +279,21 @@ func (a *App) drawInstall(c Rect) {
 	p := a.inst
 	y := c.Y + 82
 	phase := txtPhasePrep
-	if p.Phase == 1 {
+	switch p.Phase {
+	case 1:
 		phase = txtPhaseCopy
+	case 2:
+		phase = txtPhaseVerify
+	case 3:
+		phase = txtPhaseDone
 	}
 	a.spinner(c.X+40, y+8, colAccent)
 	a.text(c.X+64, y, phase, colAccent, 1)
 	y += 40
-	if p.Name != "" {
+	if p.Partition != "" {
+		a.text(c.X+40, y, p.Partition+"  "+p.Current, colDim, 1)
+		y += 30
+	} else if p.Name != "" {
 		label := txtSrcFile + "：" + p.Name
 		a.text(c.X+40, y, label, colDim, 1)
 		y += 30

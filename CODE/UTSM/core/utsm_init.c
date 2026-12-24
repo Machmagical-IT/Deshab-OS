@@ -46,6 +46,10 @@ void utsm_init(void) {
     }
 
     utsm_process_init();
+    if (!utsm_process_alloc_kernel(0x4B45524E454CULL)) {
+        panic_full("CAP-E01 KERNEL PROCESS INIT FAILED",
+                   "utsm_init: reserved kernel capability process slot unavailable", 0);
+    }
 }
 
 utsm_segment_desc *utsm_get_segment(u32 slot) {

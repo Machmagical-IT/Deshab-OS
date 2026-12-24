@@ -394,10 +394,15 @@ static int session_run(void) {
     if (load_netman) run_svc("srv.netman.run");
     milestone(7, "netman done");
 
-    /* dev_mode：跑 shell 自动测试命令序列（母本 DSK dev_mode 行为） */
+    /* dev_mode：跑 shell 自动测试命令序列（母本 DSK dev_mode 行为）。
+     * 必须走非交互 selftest：交互 shell_run 会阻塞在此，导致 desktop
+     * 无法 spawn、Windows guest runner 无法启动。 */
     if (dev_mode || fi_dev_mode) {
         g_log->info("[session] dev_mode -> shell auto-test");
-        run_svc("srv.shell.run");
+        if (!svc("srv.shell.selftest"))
+            g_log->warn("[session] srv.shell.selftest missing; dev auto-test skipped");
+        else
+            run_svc("srv.shell.selftest");
     }
 
     /* 登录：skip_firstinit 不再隐式跳过登录；只有独立授权的 skip_login 生效。 */

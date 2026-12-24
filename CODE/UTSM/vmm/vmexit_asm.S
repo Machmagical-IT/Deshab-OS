@@ -57,6 +57,7 @@ vmx_vm_exit_handler:
 
     /* Step 3: Restore all 16 guest GPRs from active_vcpu->regs.
      * C handlers may have modified fields (e.g. rax = hypercall return value). */
+    .macro restore_active_guest_gprs
     movq g_active_guest_regs(%rip), %rax
     movq  8(%rax), %rbx
     movq  16(%rax), %rcx
@@ -73,6 +74,8 @@ vmx_vm_exit_handler:
     movq  104(%rax), %r14
     movq  112(%rax), %r15
     movq  0(%rax), %rax
+    .endm
+    restore_active_guest_gprs
 
     /* Step 4: Check terminate flag without clobbering guest RAX.
      * The old `movl g_guest_terminated, %eax` zeroed every IN/CPUID
@@ -112,3 +115,12 @@ vmx_vm_exit_handler:
     movq (%rax), %rsp
     movq g_active_saved_return_rip(%rip), %rax
     jmpq *(%rax)
+
+/* Called only after linux_resume saved its host stack and continuation.
+ * On success VM-exit will jump to that continuation; on VMfail return
+ * through the ordinary call stack so the caller can report the error. */
+.global vmx_resume_parked_gprs
+vmx_resume_parked_gprs:
+    restore_active_guest_gprs
+    vmresume
+    ret

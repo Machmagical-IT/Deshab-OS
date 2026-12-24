@@ -256,13 +256,22 @@ build.ps1: 编译 UTSM/工具/驱动，把 SYSTEM/{ESP,DATA,WIN} 打成 GPT 三�
 ISO/run_qemu.bat [dev|release|realtest|ne]: 用 QEMU + UEFI 固件启动对应镜像（默认 dev），串口输出到 stdio。
 ISO/run_qemu_kvm.sh: 默认 12G 内存（Limine 会把 SYSTEM/boot 里的 rootfs 模块装进内存）。
 
-安装器（INSTALL/，2026-12-02 起改为"直接复制"，不再联网下载）：
+安装器（INSTALL/，2026-12-10 起为"重分区格式化后逐文件复制"，不再联网下载或整盘 dd）：
   wsl bash INSTALL/build_installer.sh → INSTALL/installer/{bzImage,initrd.gz} + ISO/deshab-installer.iso
     （grub-mkrescue 混合 BIOS+UEFI，约 18MB；内核配置 INSTALL/configs/installer_defconfig，
      无网卡、无网络栈、无 9p）。
-  安装方式 = 宿主机把 ISO 文件夹里的每个 deshab-*.img 以**只读 virtio-blk 磁盘**直通进 guest
-    （-device virtio-blk-pci,serial=<文件名>），安装器用 serial 还原文件名列出镜像源，
-    把选中的磁盘直接复制到目标盘；全程不联网、不下载、不校验 SHA。
+  安装方式 = ① 宿主机把 ISO 文件夹里的每个 deshab-*.img 以**只读 virtio-blk 磁盘**直通进 guest
+    （-device virtio-blk-pci,serial=<文件名>），或 ② 从 U 盘数据分区读取 *.img：
+    init 最多轮询 20 秒，只读挂载 exFAT/VFAT/ext4 分区到 /mnt/usbN；
+    图形/文本安装器合并两类来源；列表隐藏源 U 盘，最终写入前再次拒绝（含手动输入），防止擦掉安装介质。
+    选中镜像后按源 GPT 三分区权重等比计算目标布局（1MiB 对齐、p3 占满末尾），
+    重建 GPT 并格式化 FAT32/ext4/NTFS，再逐文件复制、保留硬链接/符号链接/元数据，
+    同步、只读重挂并全量校验 SHA-256；不执行整盘 dd，不联网、不下载。
+    源镜像必须带 `SYSTEM/DESHAB64/INSTALLER.CNF`（format=1、file-copy、
+    firstinit_disk_grow=0、firstinit_sha256、固定 ext4 UUID），安装器还会直接读取
+    源 ext4 超级块 UUID 和实际 firstinit.drv 哈希；批准锁在
+    `INSTALL/installer/gui/firstinit_lock.go`，打包器先比对再写清单，旧镜像/陈旧驱动以 E22 拒绝。
+    FirstInit 不再扩盘或搬迁 WIN/DATA；全程不自动改分区边界。
   不用 9p/virtio-fs：Windows 版 QEMU 11.0.0 编译时未启用 fsdev
     （-fsdev local 直接报 "fsdev support is disabled"，-device help 里也没有 virtio-9p-pci）。
   ISO/run_installer.bat：[1] 安装启动（自动枚举本文件夹 deshab-*.img 逐个接入为只读盘；

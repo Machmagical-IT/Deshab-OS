@@ -363,12 +363,15 @@ void smp_ap_entry(u64 arg) {
     if (g_ap_entry) {
         u32 gc = (u32)arg;
         utsm_percpu_set_self(gc);
+        /* VM exits restore this AP's host TR from the VMCS. The trampoline
+         * GDT has no TSS; install the per-CPU GDT/TR before announcing ready. */
+        gdt_load_this_cpu();
+        idt_load_this_cpu();
         if (gc < UTSM_MAX_CPUS) {
             g_percpu[gc].apic_id = lapic_id_this_cpu();
             g_percpu[gc].online = 1;
         }
         g_ap_online = 1;
-        idt_reload();
         log_info("[SMP] AP1 online");
         g_ap_entry(g_ap_arg);
         for (;;) { __asm__("cli; hlt"); }

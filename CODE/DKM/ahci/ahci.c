@@ -104,12 +104,20 @@ typedef struct __attribute__((packed)) ahci_cmd_table {
 
 static const struct dkm_log_api *g_log;
 static volatile u32 *g_abar;
-static u32 g_ready_port = 0xffffffffu;
-static ahci_cmd_header *g_cmd_header;
-static struct dkm_dma_buffer g_cmd_table;
-static struct dkm_dma_buffer g_data;
-/* IDENTIFY 读出的用户可寻址扇区数；LBA48 优先，回退 LBA28 */
-static u64 g_sector_count;
+
+/* 每个已识别端口拥有独立命令表和 DMA 数据缓冲。块设备 ctx 指向该结构，
+ * 不能再用全局 ready_port：Windows Guest 同时需要 Deshab ESP 和 DESHABWIN。 */
+struct ahci_port_state {
+    ahci_cmd_header *cmd_header;
+    struct dkm_dma_buffer cmd_table;
+    struct dkm_dma_buffer data;
+    u64 sector_count;
+    u32 port;
+    int present;
+    char name[12];
+};
+
+static struct ahci_port_state g_ports[32];
 
 static u32 pci_read(u8 bus, u8 dev, u8 func, u8 reg) {
     return dkm_pci_read(bus, dev, func, reg);
@@ -401,8 +409,9 @@ static int ahci_write_blocks_internal(u32 port, ahci_cmd_header *hdr, struct dkm
 }
 
 static int ahci_block_read(void *ctx, u64 lba, u32 count, void *buffer) {
-    (void)ctx;
-    if (g_ready_port == 0xffffffffu || !g_cmd_header) return -1;
+    struct ahci_port_state *st = (struct ahci_port_state *)ctx;
+    if (!st || !st->present || !st->cmd_header || !buffer || count == 0) return -1;
+    if (lba >= st->sector_count || count > st->sector_count - lba) return -2;
     DKM_STAT_INC(ahci_block_reads);
     /* 每次 4KiB 一读都打两行串口会把 Windows Guest 启动拖慢几十秒，
      * 这里只保留前 16 次和错误路径的日志。 */
@@ -410,12 +419,15 @@ static int ahci_block_read(void *ctx, u64 lba, u32 count, void *buffer) {
     int log_it = 0;
     if (read_logs < 16) { read_logs++; log_it = 1; }
     if (log_it) {
+        log_hex("[ahci] block_read port=", st->port);
         log_hex("[ahci] block_read lba=", lba);
         log_hex("[ahci] block_read count=", count);
     }
     while (count > 0) {
         u32 chunk = count > 16 ? 16 : count;
-        int status = ahci_read_blocks_internal(g_ready_port, g_cmd_header, &g_cmd_table, &g_data, lba, chunk, buffer);
+        int status = ahci_read_blocks_internal(st->port, st->cmd_header,
+                                               &st->cmd_table, &st->data,
+                                               lba, chunk, buffer);
         if (status != 0) return status;
         lba += chunk;
         count -= chunk;
@@ -425,20 +437,23 @@ static int ahci_block_read(void *ctx, u64 lba, u32 count, void *buffer) {
 }
 
 static int ahci_block_write(void *ctx, u64 lba, u32 count, const void *buffer) {
-    (void)ctx;
-    if (g_ready_port == 0xffffffffu || !g_cmd_header) return -1;
+    struct ahci_port_state *st = (struct ahci_port_state *)ctx;
+    if (!st || !st->present || !st->cmd_header || !buffer || count == 0) return -1;
+    if (lba >= st->sector_count || count > st->sector_count - lba) return -2;
     DKM_STAT_INC(ahci_block_writes);
-    /* ensure port is in ST+FRE state */
-    u32 base = HBA_PORT_BASE + g_ready_port * HBA_PORT_SIZE;
+    /* ensure this port is in ST+FRE state */
+    u32 base = HBA_PORT_BASE + st->port * HBA_PORT_SIZE;
     u32 cmd = g_abar[(base + PxCMD) / 4];
     if (!(cmd & AHCI_CMD_ST) || !(cmd & AHCI_CMD_FRE)) {
         g_log->warn("[ahci] port not ready; restarting");
-        ahci_stop_port(g_ready_port);
-        ahci_start_port(g_ready_port);
+        ahci_stop_port(st->port);
+        ahci_start_port(st->port);
     }
     while (count > 0) {
         u32 chunk = count > 16 ? 16 : count;
-        int status = ahci_write_blocks_internal(g_ready_port, g_cmd_header, &g_cmd_table, &g_data, lba, chunk, buffer);
+        int status = ahci_write_blocks_internal(st->port, st->cmd_header,
+                                                &st->cmd_table, &st->data,
+                                                lba, chunk, buffer);
         if (status != 0) return status;
         lba += chunk;
         count -= chunk;
@@ -459,8 +474,10 @@ static int ahci_read_lba0(u32 port, ahci_cmd_header *hdr, struct dkm_dma_buffer 
     return status;
 }
 
-static int ahci_identify_port(u32 port, const struct dkm_dma_api *dma) {
-    if (!dma || !dma->alloc_pages) return -1;
+static int ahci_identify_port(u32 port, const struct dkm_dma_api *dma,
+                              struct ahci_port_state *st) {
+    if (!st || !dma || !dma->alloc_pages) return -1;
+    u64 sector_count = 0;
 
     u32 base = HBA_PORT_BASE + port * HBA_PORT_SIZE;
     u32 ssts = g_abar[(base + PxSSTS) / 4];
@@ -549,18 +566,21 @@ static int ahci_identify_port(u32 port, const struct dkm_dma_api *dma) {
              * 否则 IDENTIFY 数据被 LBA0 内容覆盖后容量丢失。 */
             if ((id[83] & 0x0400u) && (id[103] | id[102] | id[101] | id[100])) {
                 /* LBA48: word100-103 小端 u16 序列拼接 */
-                g_sector_count = (u64)id[100] | ((u64)id[101] << 16)
-                               | ((u64)id[102] << 32) | ((u64)id[103] << 48);
+                sector_count = (u64)id[100] | ((u64)id[101] << 16)
+                             | ((u64)id[102] << 32) | ((u64)id[103] << 48);
             } else {
                 /* LBA28: word60-61 */
-                g_sector_count = (u64)id[60] | ((u64)id[61] << 16);
+                sector_count = (u64)id[60] | ((u64)id[61] << 16);
             }
-            log_hex("[ahci] IDENTIFY sector_count=", g_sector_count);
-            ahci_read_lba0(port, hdr, &table, &data);
-            g_ready_port = port;
-            g_cmd_header = hdr;
-            g_cmd_table = table;
-            g_data = data;
+            log_hex("[ahci] IDENTIFY sector_count=", sector_count);
+            if (sector_count == 0) return -8;
+            if (ahci_read_lba0(port, hdr, &table, &data) != 1) return -9;
+            st->port = port;
+            st->cmd_header = hdr;
+            st->cmd_table = table;
+            st->data = data;
+            st->sector_count = sector_count;
+            st->present = 1;
             return 1;
         }
         __asm__ volatile("pause");
@@ -684,11 +704,15 @@ int driver_init(const struct dkm_kernel_api *api,
     if (api->dma) {
         for (u32 port = 0; port < 32; port++) {
             if (pi & (1u << port)) {
-                int ident = ahci_identify_port(port, api->dma);
+                int ident = ahci_identify_port(port, api->dma, &g_ports[port]);
                 if (ident > 0) {
                     identified++;
                     DKM_STAT_INC(ahci_identify_ok);
-                    break;
+                } else if (ident < 0) {
+                    /* 已确认 SATA 设备存在；空端口/非 SATA 签名返回 0。 */
+                    log_hex("[ahci] IDENTIFY failed port=", port);
+                    log_hex("[ahci] IDENTIFY failed rc=", (u64)(i64)ident);
+                    return ident;
                 }
             }
         }
@@ -697,15 +721,29 @@ int driver_init(const struct dkm_kernel_api *api,
     }
     log_hex("[ahci] identified ports=", identified);
     if (identified && api->block && api->block->register_device) {
-        struct dkm_block_device_desc desc;
-        desc.name = "ahci0";
-        desc.sector_size = 512;
-        desc.sector_count = g_sector_count;
-        desc.ctx = 0;
-        desc.read = ahci_block_read;
-        desc.write = ahci_block_write;
-        int index = api->block->register_device(&desc);
-        log_hex("[ahci] block provider index=", (u64)(i64)index);
+        for (u32 port = 0; port < 32; port++) {
+            struct ahci_port_state *st = &g_ports[port];
+            if (!st->present) continue;
+            st->name[0] = 'a'; st->name[1] = 'h'; st->name[2] = 'c';
+            st->name[3] = 'i'; st->name[4] = (char)('0' + port / 10);
+            st->name[5] = (char)('0' + port % 10);
+            st->name[6] = '\0';
+            /* 端口 <10 时使用ahci0..ahci9，避免 ahci00 改变既有设备名。 */
+            if (port < 10) {
+                st->name[4] = (char)('0' + port);
+                st->name[5] = '\0';
+            }
+            struct dkm_block_device_desc desc;
+            desc.name = st->name;
+            desc.sector_size = 512;
+            desc.sector_count = st->sector_count;
+            desc.ctx = st;
+            desc.read = ahci_block_read;
+            desc.write = ahci_block_write;
+            int index = api->block->register_device(&desc);
+            log_hex("[ahci] block provider port=", port);
+            log_hex("[ahci] block provider index=", (u64)(i64)index);
+        }
     } else if (identified) {
         g_log->warn("[ahci] block API unavailable; provider not registered");
     }

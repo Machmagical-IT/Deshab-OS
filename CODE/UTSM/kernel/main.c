@@ -14,6 +14,7 @@
 #include <utsm/xj380_loader.h>
 #include <utsm/zt5_loader.h>
 #include <utsm/windows_guest.h>
+#include <utsm/vm_machine.h>
 #include <utsm/instr.h>
 #include <utsm/attest.h>
 #include "ini_parser.h"
@@ -412,9 +413,10 @@ void kernel_main(void) {
     drr_init();
     INSTR_TS_END(ts_drr, "drr_init");
     log_info("[UTSM] drr init ok");
-    /* 启动期能力证明：DRR 快照/回滚已立；真 MAC 为 Phase 9（占位 CRC64） */
+    /* 页 MAC 与 mac_root 已使用 root-keyed BLAKE2b；页条目只存 64 位
+     * 截断值。attest 证明该实现已接入，不宣称完整 256 位认证或 KMS。 */
     attest_report_ready("drr", "DRR-E30");
-    attest_report("drr_real_mac", "DRR-E31", 0);
+    attest_report_ready("drr_real_mac", "DRR-E31");
 
     log_info("[UTSM] core init begin");
     INSTR_TS_DECL(ts_utsm);
@@ -460,10 +462,39 @@ void kernel_main(void) {
     INSTR_TS_DECL(ts_dkm);
     INSTR_TS_BEGIN(ts_dkm);
     dkm_init();
-    /* 服务总线在 dkm_fill_platform_info 内才挂入 kernel_api.bus；
-     * kern.boot.dismiss 必须在其之后注册，否则 boot_status_register 静默
-     * 返回，session 侧 probe 永远失败。 */
+    /* 先播种内核服务，再运行策略/枚举自测；仍早于一切外部驱动加载。 */
     dkm_fill_platform_info();
+    dkm_bus_set_policy_mode(ini_get_bool(cfg, "security", "enforce_driver_services", 0)
+                            ? DKM_BUS_POLICY_ENFORCE : DKM_BUS_POLICY_AUDIT);
+    int bus_selftest_rc = dkm_bus_policy_selftest();
+    if (bus_selftest_rc != 0) {
+        panic_full("BUS-E08 POLICY SELFTEST FAILED",
+                   "manifest service authorization matcher failed", 0);
+    }
+    if (dkm_driver_hash_selftest() != 0) {
+        panic_full("DKM-E57 SHA256 SELFTEST FAILED",
+                   "FIPS 180-4 abc vector mismatch", 0);
+    }
+    int manifest_selftest_rc = dsm_manifest_selftest_run();
+    if (manifest_selftest_rc != 0) {
+        panic_full("DKM-E58 MANIFEST PARSER SELFTEST FAILED",
+                   "valid/truncated/trailing-data parser test failed", 0);
+    }
+    vm_file_policy_apply_config(cfg);
+    int file_policy_rc = vm_file_policy_selftest();
+    if (file_policy_rc != 0) {
+        log_hex64("[GUEST] file policy selftest failed at line=", (u64)(i64)file_policy_rc);
+        panic_full("HCALL-E06 GUEST FILE POLICY SELFTEST FAILED",
+                   "guest filename/whitelist negative test failed", 0);
+    } else {
+        log_info("[GUEST] filename/whitelist negative tests ok");
+    }
+    if (hcall_file_policy_log_selftest() != 0) {
+        panic_full("HCALL-E07 FILE LOG SELFTEST FAILED",
+                   "guest denial profile/log path did not reject test name", 0);
+    }
+    /* kern.boot.dismiss 必须在总线播种后注册，否则 boot_status_register
+     * 静默返回，session 侧 probe 永远失败。 */
     boot_status_register();
     /* 转圈任务从此和启动主流程并发。guest 运行期间把主机定时器罩住，
      * 避免 LAPIC tick 把 guest 打成 external-interrupt 退出风暴。 */
@@ -754,6 +785,11 @@ void kernel_main(void) {
         boot_selftest_run(self_level);
         boot_panic_test(cfg);
         if (self_level >= 2) {
+            /* spinner 是优先级 0 的真实 READY 任务；runqueue 自测要求
+             * 队列为空。先关闭并让出一次，让它经正常 task_exit 路径退出。 */
+            extern void boot_status_dismiss(void);
+            boot_status_dismiss();
+            utsm_sched_yield();
             INSTR_TS_DECL(ts_self);
             INSTR_TS_BEGIN(ts_self);
             int result = utsm_selftest_run();

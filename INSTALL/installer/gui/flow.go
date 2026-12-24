@@ -99,16 +99,21 @@ func (a *App) startInstall() {
 		return
 	}
 	src := a.srcs[a.srcSel]
-	target := a.disks[a.diskSel].Name
+	target := a.disks[a.diskSel]
+	if mountedSourceDisks()[target.Name] || targetSourceDisk(src) == target.Name {
+		a.fail("INSTALLER-E06", "拒绝写入正在提供镜像的安装介质", nil)
+		return
+	}
 	a.screen = scInstall
-	a.inst = InstallProgress{Name: src.Name, Total: src.Size}
+	a.inst = InstallProgress{Name: src.Name}
 	a.lastProg = a.inst
 	a.lastTime = nowMS()
 	a.dirty = true
 
 	go func() {
-		err := copyImage(src, target, func(p InstallProgress) {
-			a.send(msgProgress(p))
+		err := installFiles(InstallOptions{
+			Source: src, Expected: target,
+			Progress: func(p InstallProgress) { a.send(msgProgress(p)) },
 		})
 		a.send(msgInstallDone{err: err})
 	}()
@@ -177,10 +182,15 @@ func (a *App) onMsg(m any) {
 			if ie, ok := v.err.(*installError); ok {
 				code = ie.Code
 			}
-			a.fail(code, v.err.Error(), a.startInstall)
+			a.fail(code, v.err.Error(), func() {
+				a.confirmBuf = ""
+				a.confirmBad = false
+				a.screen = scConfirm
+				a.dirty = true
+			})
 			return
 		}
-		logf("安装完成，已写入 %d 字节", a.inst.Written)
+		logf("文件化安装与全量校验完成")
 		a.screen = scDone
 		a.doneDeadline = nowMS() + 15000
 		a.dirty = true
@@ -321,6 +331,8 @@ func (a *App) onEsc() {
 		a.dirty = true
 	case scError:
 		a.poweroff()
+	case scInstall, scDone:
+		// 安装途中 Esc 不得直接断电；完成页由 Enter 关机。
 	default:
 		a.poweroff()
 	}
@@ -458,16 +470,26 @@ func (a *App) actionNext() {
 			return
 		}
 		a.clampDiskSel()
-		if a.disks[a.diskSel].Size < a.needBytes() {
-			a.diskWarn = txtDiskTooSmall
-			a.dirty = true
+		src := a.srcs[a.srcSel]
+		d := a.disks[a.diskSel]
+		_, layout, err := PrepareLayout(src, d.Size)
+		if err != nil {
+			code := "INSTALLER-E30"
+			if ie, ok := err.(*installError); ok {
+				code = ie.Code
+			}
+			a.fail(code, err.Error(), func() { a.screen = scDisk; a.dirty = true })
 			return
 		}
+		a.targetLayout = layout
 		a.diskWarn = ""
 		a.confirmBuf = ""
 		a.confirmBad = false
 		a.screen = scConfirm
-		logf("确认页: 源 %s 目标 /dev/%s", a.srcs[a.srcSel].Name, a.disks[a.diskSel].Name)
+		logf("DESHAB-LAYOUT-CONFIRM source=%s target=/dev/%s", src.Name, d.Name)
+		for role := roleESP; role < roleCount; role++ {
+			logf("DESHAB-LAYOUT-CONFIRM %s sectors=%d", partNames[role], layout.Parts[role].Sectors)
+		}
 		a.dirty = true
 	}
 }

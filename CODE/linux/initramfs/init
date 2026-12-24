@@ -82,7 +82,12 @@ if [ $VDB_OK -eq 1 ]; then
                 sleep 0.1
                 j=$((j + 1))
             done
-            if [ -b /dev/vdc ]; then
+            # The separate workbench volume is managed by the PID 1 wrapper:
+            # let it check the unmounted filesystem and mount it rw once.
+            # Legacy KDE volumes keep the read-only overlay path below.
+            if [ -b /dev/vdc ] && [ -f /mnt/root/usr/local/share/deshab/workbench-volume ]; then
+                klog "[utsm-linux] deferring workbench mount to guest PID 1"
+            elif [ -b /dev/vdc ]; then
                 klog "[utsm-linux] /dev/vdc found, mounting persist read-only..."
                 # Never remount vdb/vdc rw: virtio writes dirty ext4 and
                 # later iget checksums fail (libreadline/grep/mkdir).

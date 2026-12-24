@@ -64,7 +64,7 @@ int linux_resume(void) {
         "leaq 1f(%%rip), %%rax\n\t"
         "movq g_active_saved_return_rip(%%rip), %%rcx\n\t"
         "movq %%rax, (%%rcx)\n\t"
-        "vmresume\n\t"
+        "call vmx_resume_parked_gprs\n\t"
         "movl $1, g_linux_resume_failed(%%rip)\n\t"
         "jmp 2f\n\t"
         "1:\n\t"

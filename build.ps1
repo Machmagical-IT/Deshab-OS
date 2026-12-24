@@ -1372,7 +1372,6 @@ Write-Host '[build] Building DKM session drivers...'
 Build-DkmDriver (Join-Path $Root 'CODE\DKM\shell\shell.c') (Join-Path $EspDir 'driver\session\shell.drv')
 Build-DkmDriverMulti @(
     (Join-Path $Root 'CODE\DKM\firstinit\firstinit.c'),
-    (Join-Path $Root 'CODE\DKM\firstinit\disk_grow.c'),
     (Join-Path $Root 'CODE\DKM\security\sec_core.c')
 ) (Join-Path $EspDir 'driver\session\firstinit.drv')
 Build-DkmDriverMulti @(
@@ -1407,7 +1406,8 @@ Build-DkmDriverMulti @(
     (Join-Path $Root 'CODE\desktop\wallpaper.c'),
     (Join-Path $Root 'CODE\desktop\wallpaper_data.c'),
     (Join-Path $Root 'CODE\desktop\wm.c'),
-    (Join-Path $Root 'CODE\desktop\zhfont.c')
+    (Join-Path $Root 'CODE\desktop\zhfont.c'),
+    (Join-Path $Root 'CODE\desktop\voxel3d.c')
 ) (Join-Path $EspDir 'driver\session\desktop.drv')
 
 # P4f: cmd（PE/EXE 兼容层前端）单源，用 Multi 版以获得 UTSM include 路径
@@ -1432,6 +1432,14 @@ Build-DkmDriverMulti @(
     (Join-Path $Root 'CODE\DKM\security\audit_ring.c'),
     (Join-Path $Root 'CODE\DKM\zts\zts_selftest.c'),
     (Join-Path $Root 'CODE\DKM\zts\zts_main.c')) (Join-Path $EspDir 'driver\misc\zts.drv')
+
+# ---------- 驱动 SHA-256 清单（必须在全部 .drv 构建完成后生成） ----------
+# 这不是数字签名：清单和 FUCK 都在可写 ESP 上，只能证明构建一致性/损坏，
+# 不能防离线篡改。内核在 driver_init 前按 manifest path 校验原始 ELF。
+$hashPython = Find-Python
+if (-not $hashPython) { throw 'Python is required to generate DRIVER.SHA' }
+& $hashPython (Join-Path $Root 'tools\build\driver_hashes.py') $EspDir
+if ($LASTEXITCODE -ne 0) { throw "DRIVER.SHA generation failed ($LASTEXITCODE)" }
 
 # 示例模块：v1 自动加载；v2 同 UUID/同名，用于 zts update 热替换演示。
 Write-Host '[build] Building ZTS sample modules...'

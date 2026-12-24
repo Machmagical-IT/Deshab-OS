@@ -4,6 +4,8 @@
  * 启动台另外读 GUESTMENU.CNF（Linux .desktop + Windows 开始菜单 .lnk）
  */
 #include "desktop.h"
+#include "../DKM/dkm_shared.h"
+#include "../DKM/windows_bridge.h"
 #include "../UTSM/include/utsm/fluent_ui.h"   /* M3: desktop_app_icon 图标映射 */
 
 /* ---- 全局状态 ---- */
@@ -807,6 +809,20 @@ void launch_guest_entry(int idx) {
  *  应用注册
  *  ============================================================ */
 
+static void *win_guest_open(app_ctx *ctx) {
+    const struct dkm_kernel_api *api = ctx->kernel_api;
+    void *fn = 0;
+    u32 version = 0;
+    if (!api || !api->bus || api->bus->probe(WIN_ENTER_SERVICE, &fn, &version) ||
+        !fn || version != 1) return "Windows desktop bridge unavailable.";
+    return ((win_enter_v1)fn)() == 0 ? "Returned to Deshab." :
+                                      "Windows desktop is not ready.";
+}
+static void win_guest_draw(void *state, app_ctx *ctx) {
+    du_draw_string(ctx->fb, (const char *)state, ctx->client_x + 12,
+                   ctx->client_y + 12, KS_TEXT_PRIMARY, KS_BG_PRIMARY, DU_ASCII_STEP);
+}
+
 void register_apps(void) {
     /* 命令行1：shell.elf（原生命令行 + 可运行 Linux 程序）*/
     g_apps[0] = (app_descriptor){
@@ -855,6 +871,10 @@ void register_apps(void) {
     };
     g_apps[7].elf_path = "system/deshab64/tools/settings.elf";
     g_app_count++;
+    g_apps[g_app_count++] = (app_descriptor){
+        .name = "windows", .display_name = "Windows", .default_w = 440, .default_h = 140,
+        .on_create = win_guest_open, .on_draw = win_guest_draw
+    };
     /* VSCode Phase 5: Linux guest 应用（VSCode 等），来自 LINUXAPP.CNF */
     register_linux_apps();
     /* P5d: Windows PE 应用，来自 PEAPPS.CNF */

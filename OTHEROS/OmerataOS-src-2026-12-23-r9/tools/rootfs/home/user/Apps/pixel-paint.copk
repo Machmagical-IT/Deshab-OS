@@ -1,0 +1,12 @@
+OMERATAPKG1
+id=pixel-paint
+name=Pixel Paint
+version=1.0
+author=Omerata
+icon=16
+width=640
+height=480
+button=Clear canvas
+body=Sketch, diagram and make pixel art.
+sha256=9e3048dbdeb12250cc9c1f86618f1101649c8eb48cbe50818d2b3864b91341fc
+sig=a18d1abdbf27b1056035137cd562f9479cf2fdce026687098bce68b457de9f1d

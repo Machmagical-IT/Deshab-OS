@@ -18,6 +18,8 @@ $(OUT): $(OBJECTS) linker.ld
 	@mkdir -p "$(ROOT)/SYSTEM/ESP/system/deshab64"
 	$(LD) $(LDFLAGS) -o $@ $(OBJECTS)
 
+main.o: guest_args.h windows_command.inc ../DKM/windows_bridge.h
+
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
 

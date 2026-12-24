@@ -20,6 +20,84 @@ mount -t devpts none /dev/pts 2>/dev/null
 mount -t tmpfs  none /tmp      2>/dev/null
 mdev -s 2>/dev/null
 
+# ---------- U 盘同盘镜像源 ----------
+# U 盘布局：p1 FAT32 启动区，p2 exFAT 数据区（放 deshab-*.img）。
+# 物理机从 U 盘启动时，内核把 U 盘枚举为 sd*/mmcblk*；这里把其中带
+# *.img 的可写分区只读挂到 /mnt/usbN，图形/文本安装器再从该目录取镜像。
+# QEMU 的 virtio-blk 直通路径不受影响（只读磁盘在这里被跳过）。
+for n in 0 1 2 3; do mkdir -p /mnt/usb$n; done
+# USB 存储枚举可能晚于内置 SATA/NVMe：不能看到任意 sd 分区就停止等待。
+# 在最多 20 秒内反复扫描并挂载分区；发现至少一个 *.img 源后才提前结束。
+# 每次只保留真正含镜像的挂载，其他分区立即卸载，避免占用内部盘。
+USBIDX=0
+SCANROUND=0
+echo "deshab-installer: scanning block devices" > /dev/kmsg 2>/dev/null
+while [ "$SCANROUND" -lt 20 ] && [ "$USBIDX" -eq 0 ]; do
+    SCANROUND=$((SCANROUND + 1))
+    mdev -s 2>/dev/null
+    for d in /sys/block/sd* /sys/block/mmcblk*; do
+        [ -e "$d" ] || continue
+        name=$(basename "$d")
+        [ "$(cat "$d/ro" 2>/dev/null)" = "1" ] && continue
+        for part in "$d/$name"*; do
+            [ -d "$part" ] || continue
+            pname=$(basename "$part")
+            pdev=/dev/$pname
+            [ -b "$pdev" ] || continue
+            # 已确认是镜像源的分区不重复挂载。
+            already=0
+            for mp in /mnt/usb*; do
+                [ -d "$mp" ] || continue
+                src=$(awk -v m="$mp" '$2 == m { print $1; exit }' /proc/mounts 2>/dev/null)
+                [ "$src" = "$pdev" ] && already=1
+            done
+            [ "$already" = "1" ] && continue
+            mnt=/mnt/usb$USBIDX
+            [ -d "$mnt" ] || continue
+            mounted=0
+            for fs in exfat vfat ext4; do
+                if mount -t "$fs" -o ro "$pdev" "$mnt" 2>/dev/null; then
+                    echo "deshab-installer: $pdev mounted ($fs) -> $mnt" > /dev/kmsg 2>/dev/null
+                    mounted=1
+                    break
+                fi
+            done
+            # 兜底：不指定类型，让内核自动探测
+            if [ "$mounted" = "0" ] && mount -o ro "$pdev" "$mnt" 2>/dev/null; then
+                echo "deshab-installer: $pdev mounted (auto) -> $mnt" > /dev/kmsg 2>/dev/null
+                mounted=1
+            fi
+            [ "$mounted" = "1" ] || continue
+            found=0
+            for f in "$mnt"/*.img; do
+                [ -f "$f" ] && found=1
+            done
+            if [ "$found" = "1" ]; then
+                echo "deshab-installer: image source ready: $pdev -> $mnt" > /dev/kmsg 2>/dev/null
+                USBIDX=$((USBIDX + 1))
+            else
+                umount "$mnt" 2>/dev/null
+            fi
+            [ "$USBIDX" -ge 4 ] && break
+        done
+        [ "$USBIDX" -ge 4 ] && break
+    done
+    [ "$USBIDX" -gt 0 ] && break
+    sleep 1
+done
+echo "deshab-installer: usb sources=$USBIDX rounds=$SCANROUND" > /dev/kmsg 2>/dev/null
+
+# 没有任何可用源时直接走文本安装器：它会在 VGA 上打印 E18 诊断。
+# 否则图形界面只显示错误码，真机没有串口时无法判断是 USB、分区还是 exFAT。
+VIRTIOSRC=0
+for d in /sys/block/vd*; do
+    [ -e "$d" ] || continue
+    [ "$(cat "$d/ro" 2>/dev/null)" = "1" ] || continue
+    ser=$(cat "$d/serial" 2>/dev/null | tr -d ' \n')
+    case "$ser" in *.img) ;; *) continue ;; esac
+    [ "$ser" = "deshab-target.img" ] && continue
+    VIRTIOSRC=1
+done
 CMDLINE=$(cat /proc/cmdline 2>/dev/null)
 has_arg() {
     for a in $CMDLINE; do
@@ -28,8 +106,27 @@ has_arg() {
     return 1
 }
 
+if [ "$USBIDX" -eq 0 ] && [ "$VIRTIOSRC" -eq 0 ]; then
+    echo "deshab-installer: no image source, entering text diagnostics" > /dev/kmsg 2>/dev/null
+    dmesg -n 1 2>/dev/null
+    if has_arg installer.console=serial; then
+        export DESHAB_TEXT_CONSOLE=serial
+    elif has_arg installer.console=text; then
+        export DESHAB_TEXT_CONSOLE=text
+    fi
+    exec /init.text
+fi
+
 # 内核日志不要再往 VT 上刷，避免盖住图形界面
 dmesg -n 1 2>/dev/null
+
+if has_arg installer.mode=text && [ -x /bin/installer-gui ]; then
+    echo "[installer] 启动统一文本安装核心"
+    /bin/installer-gui
+    RC=$?
+    echo "[installer] 文本核心退出 rc=$RC，停留在诊断 shell"
+    exec /bin/sh
+fi
 
 if has_arg installer.console=serial || has_arg installer.console=text; then
     exec /init.text

@@ -416,6 +416,18 @@ void vmx_vmcs_write(u64 field, u64 value) {
     );
 }
 
+int vmx_vmcs_write_checked(u64 field, u64 value) {
+    u8 ok;
+    __asm__ volatile(
+        "vmwrite %2, %1\n"
+        "seta %0\n"          /* CF=0 且 ZF=0 才是 VMsucceed */
+        : "=q"(ok)
+        : "r"(field), "r"(value)
+        : "memory"
+    );
+    return ok ? 0 : -1;
+}
+
 int vmx_vmlaunch(void) {
     int err;
     __asm__ volatile(

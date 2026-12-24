@@ -1,0 +1,21 @@
+<html><head><title>OmerataOS</title>
+<style>body{font-family:system-ui}</style></head>
+<body>
+<script>
+let nums = [1, 2, 3, 4];
+const twice = function (n) { return n * 2; };
+var sum = 0;
+for (var i = 0; i < nums.length; i++) sum = sum + nums[i];
+var obj = { engine: "MuJS", sum: sum, doubled: nums.map(twice) };
+var re = /MuJS/i;
+document.write("<p><b>JS OK</b> - " + obj.engine + " | 1+2+3+4=" + sum + " | twice(7)=" + twice(7) + " | map=" + obj.doubled.join(",") + " | JSON=" + JSON.stringify(obj) + " | regex=" + re.test(obj.engine) + "</p>");
+</script>
+<h1>Welcome to OmerataOS</h1>
+<p>This page is rendered by the built-in <b>Browser</b> application. The HTML parser strips tags, decodes entities, wraps text and paints it with the 3x supersampled font atlas.</p>
+<h2>What works today</h2>
+<p>VBE 1024x768x32 framebuffer, ext4 read/write, a preemptive scheduler, the glass desktop and the Intel e1000 network driver.</p>
+<p>The browser speaks HTTP/1.0 over TCP, accepts https:// through the host TLS bridge, and runs the MuJS ES5.1 engine (arrays, objects, JSON, RegExp, closures, document.write) and can also open pages stored on the OmerataOS volume with the local:// scheme.</p>
+<h2>Try it</h2>
+<p>Type a URL in the bar and press Enter. Use Up and Down to scroll long pages. local:///www/index.html always works, even without a network.</p>
+<p>&amp; entities &lt;like&gt; this are decoded correctly.</p>
+</body></html>

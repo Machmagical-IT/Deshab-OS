@@ -1,4 +1,4 @@
-﻿# INSTALL/publish_release.ps1
+﻿﻿# INSTALL/publish_release.ps1
 #
 # DeshabOS GitHub Release 发行脚本（本地构建 + gh CLI）。
 #
@@ -315,7 +315,7 @@ $installerNote = ""
 foreach ($ea in $ExtraAssets) {
     $en = [System.IO.Path]::GetFileName($ea)
     if ($en -like '*.iso') {
-        $installerNote = "- ``$en``：装机镜像（Hybrid BIOS+UEFI，联网后自动从本 Release 拉取镜像写入目标硬盘）"
+        $installerNote = "- ``$en``：文件化安装器（Hybrid BIOS+UEFI；从同目录只读 Deshab 镜像提取内容，重分区/格式化后逐文件复制并校验）"
     }
 }
 
@@ -331,11 +331,12 @@ $installerNote
 25GiB GPT：p1 ESP FAT32 7GiB / p2 DATA ext4 3GiB / p3 NTFS ~15GiB
 
 ## 安装
-使用仓库 ``INSTALL/deshab-installer.iso``（Hybrid BIOS+UEFI）启动，
-联网后自动从本 Release 拉取并写入目标硬盘；或手动：
+使用 ``deshab-installer.iso``（Hybrid BIOS+UEFI）启动，并将本 Release 的
+``deshab-*.img`` 作为只读数据盘接入或放在安装 U 盘的数据分区。安装器会按源
+p1:p2:p3 比例计算目标布局，整盘清除后格式化并逐文件复制、保留硬链接和校验。
+不再把系统镜像直接 DD 到目标硬盘，首次启动也不会搬移或扩充分区。
 
     $joinNote
-    dd if=deshab-release.img of=/dev/sdX bs=4M conv=fsync     # 或用 Rufus 写入
 
 SHA256（解压后镜像）：``$imgHash``
 "@

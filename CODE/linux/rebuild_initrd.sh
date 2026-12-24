@@ -74,8 +74,7 @@ if [[ "${SKIP_ROOTFS_PATCH:-}" != "1" && -f "$ROOTFS" ]]; then
     M=$(mktemp -d)
     mount -o loop "$ROOTFS" "$M"
     if [[ -d "$M/usr/local/bin" ]]; then
-        cp -f "$INITRAMFS_TMP/bin/utsm_exec_daemon" "$M/usr/local/bin/utsm_exec_daemon"
-        chmod 0755 "$M/usr/local/bin/utsm_exec_daemon"
+        bash "$REPO/CODE/linux/install_guest_entrypoint.sh" "$M" "$INITRAMFS_TMP/bin/utsm_exec_daemon"
         echo "[initrd] patched daemon into linux-rootfs.img"
         # Arch glibc /bin/sh SIGSEGVs in this VMM. Host ping/Xfbdev helpers
         # go through /bin/sh; keep /bin/bash for scripts that need it.

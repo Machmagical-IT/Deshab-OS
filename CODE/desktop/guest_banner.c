@@ -30,6 +30,7 @@ static const char *phase_text(u32 phase, u32 percent, u32 detail) {
     case GUEST_PHASE_POST:   return "同步组件";
     case GUEST_PHASE_READY:  return "已就绪";
     case GUEST_PHASE_FAILED: return "失败";
+    case GUEST_PHASE_STOPPED: return "虚拟机已停止";
     default: return "";
     }
 }

@@ -215,6 +215,11 @@ void ps2_mouse_init(void) {
     }
 }
 
+/* 3D 桌面：取原始相对位移（不更新 2D 光标坐标），供转视角使用。 */
+int dt_mouse_delta(int *dx, int *dy, u32 *btns) {
+    return dkm_input_mouse_step(&g_input, dx, dy, btns);
+}
+
 /* 返回 1 = 有新鼠标数据包（驱动坐标已更新）。 */
 int ps2_mouse_poll(void) {
     int dx = 0, dy = 0;

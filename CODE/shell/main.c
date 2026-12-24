@@ -1390,6 +1390,7 @@ static void cmd_help(void) {
     term_puts("  pci           列出 PCI 设备\n");
     term_puts("  run <NAME.ELF> 运行根目录下的工具程序\n");
     term_puts("  dsl <prog> [args]  通过双内核兼容层运行 Linux 程序\n");
+    term_puts("  dsw <command>      Windows Guest Agent command\n");
     term_puts("  dsl ls [path]      列出 Linux 目录\n");
     term_puts("  dsl cat <path>     显示 Linux 文件内容\n");
     term_puts("  dsl push <本地> <linux路径>  上传 FAT32 文件到 Linux\n");
@@ -2003,23 +2004,7 @@ static int path_search_and_run(const char *name, const char *args) {
 static void cmd_dsl_push(const char *local, const char *remote);
 static void cmd_dsl_pull(const char *remote, const char *local);
 
-/* 简单 token 分词：将 args 按空格切分为 argv[]，返回 argc。
- * 不支持引号转义（保持与 shell 其余部分一致的简单分词）。 */
-static int split_args(const char *args, char argv[16][64], int max_argc) {
-    int argc = 0;
-    const char *p = args;
-    while (*p && argc < max_argc) {
-        while (*p == ' ') p++;
-        if (*p == 0) break;
-        int len = 0;
-        while (*p && *p != ' ' && len < 63) {
-            argv[argc][len++] = *p++;
-        }
-        argv[argc][len] = 0;
-        argc++;
-    }
-    return argc;
-}
+#include "guest_args.h"
 
 /* 打印兼容层错误码对应的提示 */
 static void dsl_print_err(const char *ctx, int rc) {
@@ -2100,7 +2085,7 @@ static void cmd_dsl(const char *args) {
     if (*args == 0) {
         term_puts_color("Linux 兼容层已就绪 (双内核 park-and-resume)\n", OK_FG);
         term_puts_color("用法: dsl <程序> [参数...]\n", DIM_FG);
-        term_puts_color("示例: dsl ls -la / dsl uname -a / dsl cat /etc/hostname\n", DIM_FG);
+        term_puts_color("示例: dsl ls / / dsl uname -a / dsl cat /etc/hostname\n", DIM_FG);
         term_puts_color("内建: dsl ls [path]  列出 Linux 目录\n", DIM_FG);
         term_puts_color("      dsl cat <path> 显示 Linux 文件\n", DIM_FG);
         term_puts_color("文件传输:\n", DIM_FG);
@@ -2112,7 +2097,7 @@ static void cmd_dsl(const char *args) {
     /* 分词参数 */
     char argv_buf[16][64];
     int argc = split_args(args, argv_buf, 16);
-    if (argc == 0) {
+    if (argc <= 0) {
         term_puts_color("dsl: 参数解析失败\n", ERROR_FG);
         return;
     }
@@ -2141,14 +2126,14 @@ static void cmd_dsl(const char *args) {
         const char *rest = args;
         while (*rest == ' ') rest++;
         while (*rest && *rest != ' ') rest++;  /* 跳过 "ls" */
-        dsl_ls(rest);
+        dsl_ls(argc == 2 ? argv_buf[1] : rest);
         return;
     }
     if (str_eq(argv_buf[0], "cat")) {
         const char *rest = args;
         while (*rest == ' ') rest++;
         while (*rest && *rest != ' ') rest++;  /* 跳过 "cat" */
-        dsl_cat(rest);
+        dsl_cat(argc == 2 ? argv_buf[1] : rest);
         return;
     }
 
@@ -2157,6 +2142,7 @@ static void cmd_dsl(const char *args) {
      *   - 否则前缀 "/bin/" */
     char path[160];
     const char *prog = argv_buf[0];
+    if (str_eq(prog, "workbench")) prog = "/tmp/workbench";
     if (prog[0] == '/') {
         int i = 0;
         while (prog[i] && i < 159) { path[i] = prog[i]; i++; }
@@ -2321,6 +2307,7 @@ static void cmd_dsl_pull(const char *remote, const char *local) {
     }
 }
 
+#include "windows_command.inc"
 static void execute_command(const char *cmd) {
     while (*cmd == ' ') cmd++;
     if (*cmd == 0) return;
@@ -2349,6 +2336,7 @@ static void execute_command(const char *cmd) {
     else if (str_eq(name, "rm") || str_eq(name, "del")) cmd_rm(args);
     else if (str_eq(name, "run")) cmd_run(args);
     else if (str_eq(name, "dsl")) cmd_dsl(args);
+    else if (str_eq(name, "dsw")) cmd_dsw((const struct dkm_kernel_api *)g_kernel_api, args);
     else if (str_eq(name, "test")) cmd_test();
     else if (str_eq(name, "probe")) cmd_probe(args);
     else if (str_eq(name, "cd")) cmd_not_impl("cd");

@@ -1,0 +1,15 @@
+Welcome to OmerataOS.
+
+You are looking at a completely custom operating system:
+
+  * a two-stage bootloader written in NASM
+  * a 32-bit C kernel, freestanding, linked with no libc
+  * PS/2 keyboard and mouse, PIT timer, ATA PIO disk driver
+  * a read-only ext4 driver with a full extent-tree walk
+  * a linear-framebuffer GUI with a window manager and a shell
+
+The shell you are typing in is a window inside that GUI,
+and every file you see is loaded straight off the disk image
+through the ext4 driver.
+
+Have fun.

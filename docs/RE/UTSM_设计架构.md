@@ -189,10 +189,22 @@ struct utsm_capability {
     uint32_t generation;
     uint32_t rights;
     uint32_t epoch;
+    uint32_t owner_process_slot;
+    uint32_t reserved0;
+    uint64_t handle;
     uint64_t uuid_digest;
     uint64_t auth_tag;
 };
 ```
+
+当前实现中，capability 由内核进程表签发并保存，`auth_tag` 是 root key +
+keyed BLAKE2b 的认证值。校验同时检查属主、活动表项、句柄、认证标签、权利、
+段世代、epoch 和边界；进程最后一个任务引用释放后撤销全部句柄。内核保留
+进程槽 0 供 `NO_PROCESS` 上下文使用，不能盗用普通进程句柄。
+
+PCKC 当前是**全局共享缓存 + 中断保护锁**，不是真正的每 CPU 独立副本；
+调度切换热路径不扫描 capability/MAC。该模型约束普通 API 编程路径，不能
+阻止已取得 Ring0 的代码直接访问内存或绕过 API。
 
 ---
 
@@ -452,7 +464,7 @@ UTSM Init
 Scheduler Init
     -> 初始化 per-CPU runqueue
     -> 初始化 per-CPU heartbeat
-    -> 初始化每 CPU PCKC
+    -> 初始化全局共享 PCKC 及中断保护锁（非每 CPU 副本）
     -> 创建 bootstrap task
     -> 创建核心服务 task
 ```

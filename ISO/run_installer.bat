@@ -6,9 +6,10 @@ REM   [1] Installer boot : boots ISO\deshab-installer.iso. Every deshab-*.img
 REM                        found in this folder is attached to the VM as a
 REM                        READ-ONLY virtio-blk disk whose serial is the file
 REM                        name, so the installer can list the images by name.
-REM                        The installer copies the chosen image DIRECTLY into
-REM                        the virtual target disk ISO\deshab-target.img
-REM                        (created here if missing). No network is used.
+REM                        The installer repartitions and formats the target,
+REM                        then copies and verifies each source partition's
+REM                        files into ISO\deshab-target.img (created here if
+REM                        missing). It does not dd the whole image. No network.
 REM                        (No 9p/virtio-fs: this QEMU build has no fsdev.)
 REM   [2] Target boot    : boots ISO\deshab-target.img (after a successful
 REM                        install, this is the installed DeshabOS disk).
@@ -86,7 +87,7 @@ if not exist "%TGT%" (
     )
 )
 echo [installer] Booting installer. In the installer: pick an image, pick the target
-echo [installer] disk, type YES. The image is copied straight into deshab-target.img.
+echo [installer] disk, type YES. The target is repartitioned/formatted, then files are copied and verified.
 "%QEMU%" -accel tcg -machine q35 -cpu qemu64 -m 4G -smp 2 ^
     -display gtk,grab-on-hover=off ^
     -drive if=pflash,format=raw,readonly=on,file="%CODE%" ^

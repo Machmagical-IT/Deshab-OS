@@ -1,0 +1,12 @@
+OMERATAPKG1
+id=omerata-tour
+name=Omerata Tour
+version=1.0
+author=Omerata
+icon=18
+width=520
+height=340
+button=Start tour
+body=A plain-text, CRC-checked app package.
+sha256=681dd79b62bec14143217a938e1da12c2f37695bc3340371e46f70f1a2dc9191
+sig=f15ffffcea780bb08c1e278397cf392377b49d07b18beb5cdbf7f68b0e07b09c

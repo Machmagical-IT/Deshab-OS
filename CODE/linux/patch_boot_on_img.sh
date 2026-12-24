@@ -37,14 +37,13 @@ GUEST="$ROOT/CODE/linux/guest"
 
 inject_scripts() {
     local img="$1"
-    local 
+    local r
     [[ -f "$img" ]] || return 0
     r=$(mktemp -d)
     if mount -o loop "$img" "$r"; then
         mkdir -p "$r/usr/local/bin" "$r/etc" "$r/mnt/persist"
         if [[ -f "$DAEMON" ]]; then
-            cp -f "$DAEMON" "$r/usr/local/bin/utsm_exec_daemon"
-            chmod 0755 "$r/usr/local/bin/utsm_exec_daemon"
+            bash "$ROOT/CODE/linux/install_guest_entrypoint.sh" "$r" "$DAEMON"
         fi
         if [[ -f "$BINDMOUNT" ]]; then
             cp -f "$BINDMOUNT" "$r/usr/local/bin/utsm_bindmount"

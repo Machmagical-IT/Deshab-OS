@@ -1,4 +1,4 @@
-﻿# Deshab Kernel Configuration — release 变体（build/configs/release/FUCK）
+# Deshab Kernel Configuration — release 变体（build/configs/release/FUCK）
 # build.ps1 -Variant release 打包前注入 SYSTEM/system/deshab64/FUCK
 # 发布版：调试零开销、进登录+向导正常路径、真机安全选项
 
@@ -112,8 +112,8 @@ require_net_wired=0
 require_net_wlan=0
 # VMX 为 guest 能力，真机不强制
 require_vmm_vmx=0
-# DRR-E31 Phase 9
-require_drr_real_mac=0
+# 页 MAC/mac_root 已接入 root-keyed BLAKE2b（页条目为 64 位截断）
+require_drr_real_mac=1
 # PKG-E10
 require_pkg=0
 # BRAND-E10
@@ -131,6 +131,15 @@ require_virtio_net=0
 # 生产认证策略：禁止 skip_* 旁路，旧无盐 SHA256/XOR 凭据必须先受控迁移。
 allow_insecure_bypass=0
 allow_legacy_userconf=0
+# manifest allowed_services 强制；DRIVER.SHA 缺失/不匹配拒绝初始化驱动。
+enforce_driver_services=1
+require_driver_hashes=1
+
+[guest]
+# guest 只能访问精确列出的根目录 8.3 文件；写默认关闭。
+file_policy=enforce
+file_write=0
+# 例：read_file1=INITRD.CPIO；按实际 guest 载荷逐项放开。
 
 [dsk]
 show_logo=1

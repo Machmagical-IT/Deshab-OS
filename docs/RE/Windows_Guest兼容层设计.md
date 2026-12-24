@@ -1,5 +1,7 @@
 # Windows 11 Guest 兼容层设计
 
+桌面入口、`dsw`、返回按钮和端到端交付顺序以[双 Guest 工作台设计](双Guest开发工作台.md)为准。可启动的 OVMF、可进入的 Windows 会话、Agent 就绪是三个独立条件。
+
 ## 1. 目标
 
 Windows 11 作为 Deshab 内核 VMX Guest 运行，提供两种呈现方式：

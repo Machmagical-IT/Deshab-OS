@@ -440,6 +440,27 @@
 4. **网络配置界面**: FirstInit 第二步，IP/DHCP/网关设置
 5. **FirstInit 完成后跳转**: 设置完成后写 firstInit=1，跳转正常启动路径
 6. **block write API**: 在 `dkm_block_api` 中增加 `write` 函数，AHCI 实现 WRITE DMA
+
+## 2026-12-07 — P1/P2 capability、服务授权与 guest 文件策略
+
+### 经验
+
+1. **身份必须覆盖全部公开入口**: lookup/probe 做了 caller 绑定后，还要检查 count/at 枚举以及 register/unregister；返回完整服务结构的 `at()` 同样能泄漏函数指针。
+2. **身份应持久化在 caller 表**: init 栈上的 provider handle 在 init 返回后失效；注册、注销和回调路径应使用 caller 的持久 `driver_desc`，不能依赖 `g_current_provider`。
+3. **配置解析采用有界游标**: parser 始终携带 `end`，字符串/空白/嵌套值/数字都先检查剩余长度；容量超限和必填字段缺失必须让整表失败，不能 skip 或截断。
+4. **自测也要验证清理与副作用**: 负向测试通过不代表没有残留；应断言服务数量恢复、测试项不存在、临时 desc 已清除，并检查日志中是否有被 `no_panic` 收集的意外失败。
+5. **每轮修复后用同源证据收口**: 最终 UTSM 与 QEMU 日志必须对应同一源码；独立审查指出的问题写入 tasks/review，未运行的真实 guest、SMP 和完整打包明确保留限制。
+
+### 教训
+
+1. **子解析器 `return -1` 不等于已设置失败标志**: 顶层只能依据统一错误标志清表时，某个直接返回路径可能造成“解析成功 + 前序 stage 保留”。所有错误必须汇入同一 malformed 清理路径。
+2. **缺省安全字段可能形成 fail-open**: stage 缺 `id` 被清零后会落入早期 trusted 兼容分支；身份、路径、stage id 等策略关键字段必须显式必填。
+3. **不要只修审查者指出的那一行**: 前导零在通用数字路径修复后，stage id 的专用 `read_u32` 仍会接受 `00/01`；同类解析入口要一起核对并加负向夹具。
+4. **自测清理路径不能绕过归属检查**: 清除 NO_UNLOAD 后还需处理测试 provider，否则 kernel 仍无法注销；测试清理应使用所属 caller 身份或显式解除测试归属。
+5. **Windows/PowerShell 生成 WSL 测试脚本要防 CRLF 和编码破坏**: 临时 shell 脚本应直接写 ASCII/LF，或在 WSL 中 `tr -d '\r'`；不要用 PowerShell 5 对含中文的脚本做字符串读写。
+
+### 后续待办（原清单续）
+
 7. **FAT32 write 支持**: 文件创建、目录项写入、FAT 链更新
 8. **内存与 MMIO 基础设施**: 物理页分配器、页表映射、高位 PCI MMIO
 9. **IRQ 后端升级**: APIC EOI/IOAPIC/MSI-X
@@ -668,3 +689,75 @@
 1. **`check_env.sh` 硬编码作者机器的绝对路径（`/mnt/d/Code/Deshab`），导致在所有其它检出上误报**: 它报出的 `wsl_mount` 缺失和随之打印的 `apt install build-essential ...` 清单具有强误导性——照做会得到 `Installing: 0`（本来就有），而真正缺失的 `dosfstools`（`pack_system_image.sh` 硬依赖，缺了构建必死在打包步）反而不在清单里。**环境检查脚本自身的路径与依赖清单都要随仓库走**，否则它比没有更糟。
 2. **「两个 PR 撞同一对 base/head」**: 网页手开与 API 自动开同时进行会重复；同分支同目标只能有一个 PR，先确认再操作。
 3. **提交信息里出现工具名会触发执行侧拦截**: 含文件系统格式化工具名的命令文本会无条件被拦；把提交信息写进文件用 `git commit -F` 读入即可绕开。
+
+## 2026-12-07 — P1/P2 权限改造审查收口
+
+1. **安全 API 要按完整对象图审查**: lookup/probe、枚举、注册/注销和回调身份属于同一攻击面；只修最先被指出的入口会留下同类缺口。
+2. **策略解析器的失败传播比语法支持更重要**: 任何子解析失败都必须汇入同一清理路径；缺省 stage id、空 name/path 和容量跳过都可能改变 trusted 或依赖语义。
+3. **自测必须检查副作用归零**: 临时服务、provider/desc、服务表数量和 caller 槽都要有清理断言；`fail_line=0` 不能掩盖日志中的清理失败。
+4. **独立审查适合多轮收敛**: 每轮只处理可证实且违背验收标准的问题，修复后保存同源日志并更新 review；不要把未运行的真实 guest、SMP 或完整打包写成已验证。
+
+## 2026-12-08 — 安装器支持 U 盘镜像源与 E18 诊断
+
+### 经验
+
+1. **等待块设备必须以“发现镜像源”为终止条件**: 内置 SATA/NVMe 的分区通常先于 USB 枚举完成；看到任意 `sd*` 分区节点就停止等待会错过稍晚出现的 U 盘。应在有限时间内反复 `mdev -s`、扫描并挂载新分区，发现至少一个 `*.img` 后才结束。
+2. **源盘排除要覆盖图形与文本两条路径**: 从 `/proc/mounts` 的 `/mnt/usbN` 反查整盘名（`sda2 -> sda`、`nvme0n1p2 -> nvme0n1`、`mmcblk0p2 -> mmcblk0`），不能只排除只读 virtio 源盘，否则用户可能把镜像写回正在提供镜像的 U 盘。
+3. **无来源时直接进入文本诊断比图形 E18 更可定位**: 诊断需包含 `/sys/block`、分区节点、USB 设备、支持的文件系统、挂载表和内核日志，并在 E18 停留足够长时间；默认 VGA 与 `installer.console=serial` 必须显式区分，避免串口测试读 VGA 输出。
+4. **保留 ISO 长文件名必须用 WSL loop 挂载 + `cp -a`**: Windows 挂载 ISO 后复制可能把 `x86_64-efi`、`.disk` 变成 8.3 名称，导致 GRUB `normal.mod not found` 和 UUID 找不到。
+
+### 教训
+
+1. **文件长度一致不等于镜像一致**: U 盘上的 `deshab-release.img` 曾与源文件同为 26,843,545,600 字节，但 SHA256 不同；exFAT 还会在复制早期就显示完整逻辑长度。必须等复制进程结束后重新计算完整 SHA256，不能凭资源管理器中的大小或 robocopy 退出前的长度判断完成。
+2. **Windows PowerShell 5.1 会把无 BOM 的 UTF-8 测试脚本按 ANSI 解析**: 含中文提示的 `.ps1` 可能直接出现语法错误；工装脚本应只用 ASCII，或保存为 UTF-8 BOM。此问题与 Linux 安装器本身无关。
+3. **同一块 U 盘上的大数据复制会拖慢 ESP 小文件更新**: 25GiB 顺序写入期间，FAT32 启动区清理/复制可能长时间占用；应优先在大数据复制前更新启动区，或等复制与校验完成后再刷新并核对 `.disk` UUID、`normal.mod`、`BOOTX64.EFI`。
+4. **管理员 PowerShell 标题出现“选择”时，脚本其实被 QuickEdit 暂停**: 曾表现为 `Format-Volume` 十余分钟无磁盘活动、进程仍 Responding、CPU 几乎不增长。让用户在该窗口按 Esc/右键解除选择后立即继续；不要误判为硬件卡死并重复启动写盘脚本。
+
+## 2026-12-11 — Windows guest W2 内存表与启动现场取证
+
+### 经验
+
+1. **ExitBootServices 前必须重新校验 memmap**: 建页表、栈和 Limine 响应会把旧 `EfiConventionalMemory` 变成 `EfiLoaderData`；用最新快照将重叠的旧 USABLE 项保守降级后，run44 保留了 4 个陈旧区间，低 4G DMA 可用页仅减少 56 页，高内存区不受影响。
+2. **进程/线程 RVA 要按当前 ntoskrnl/PDB 核对**: `nt+0x6F0AF0` 是 `Phase1Initialization`，`KiStartSystemThread` 是 `nt+0x6A0AF0`；修改等待对象探针前必须先确认命中条件与进程链表遍历是否真的到达目标进程。
+3. **并发实验使用独立盘、ESP 副本、OVMF vars、串口和 QMP**: 启动前重新枚举 QEMU 进程及 `/tmp/q*.qmp`，发现其他会话的 run48 后不得接管、终止或覆盖其日志。
+
+### 教训
+
+1. **memmap 修复不是 W2 全部根因的证明**: run44/46 仍只到 `Registry/smss`，没有到达 run39 的服务阶段；不能把“陈旧 USABLE 页导致宿主页面被清零”的强候选写成已解释全部 Windows 崩溃。
+2. **QEMU 在 `-no-reboot` 下会因 guest reset/triple fault 退出**: 串口截断和进程消失不能直接归为外部终止；后续需用保留现场的 reboot action、KVM `TRIPLE_FAULT/SHUTDOWN` 跟踪和独立 reset 日志区分原因。
+3. **不要用旧 crash dump 或错误 RVA 推断当前现场**: 每次分析都要绑定本轮 NT 基址、CR3、EPT PML4 和同源 PDB；嵌套读取 L2 页表页时也必须经 EPT 翻译。
+4. **低 4G DMA 池与 guest RAM 分配必须分开**: run49 在 OOBE 阶段耗尽全部 `0x6208b` 个低池页，`MM-E22 req=1/free=0`；EPT 页表和按需 guest 页可位于 >4G，应走高内存池并保留低 4G 给真实设备总线 DMA。
+5. **慢启动观察窗不能太短**: run49 约 25 分钟才出现 autochk，之后才到 csrss/services；run44/46 约 10 分钟的“停在 smss”不足以判定永久阻塞。
+
+### 追加教训
+
+1. **不要凭单一采样 RIP 判定死循环**: viostor `+0x10BA` 只是 port-I/O helper 的 `ret`，ntdll 的 KTRAP_FRAME 也可能保存已处理的历史缺页；必须结合多次采样、CR3、页表项、磁盘计数和进程状态。
+2. **修复版 ELF 要核对实际 ESP 内容**: run50 启动时其 ESP 内 UTSM 的 SHA256 仍等于旧 `utsm-dmafix.elf`；不能仅因源码已编译就把该轮结果记为新修复验证。
+
+## 2026-12-17 — Windows guest W2 run65：固件 RTC 循环与 CMOS 0x0A UIP 实现
+
+### 经验
+
+1. **run65 是 clean Win11 + viostor 的最小链路**: 不叠加 run17/20/32 等旧系统卷状态、不预注入完整驱动，bootmgr 走标准 BIOS INT 13h + UEFI misc device 路径；适用于验证"Deshab 自有 VMX + OVMF + bootmgr"能否完整过 UEFI。
+2. **固件与 guest 的 CR3 切换是分阶段的**: run65 先在 bootmgr 页表 `0x1ae000` 下活动，加载 bootmgfw/切换到固件 EPT `0x7fa01000`，两者交替多次后停在固件 RTC helper `0x7f8cd747/0x7f8cd7ae` 的 `in/out dx,al` 上——这说明 bootmgr 已经完成了它的工作（跳转到 winload 前把控制权还给了固件），卡在的是 **OVMF 自身** 的 `GetTime` 循环。
+3. **cmos_read(0x0A) 的行为必须像真实 RTC**: EDK2 PcRtc 在同一索引下会多次 `in 0x71`，要求两次读到的 UIP 位**完全一致**（同一 out 0x70 之后，RTC 不变化）；切换索引时 UIP 变化才合理。旧实现用全局翻转计数器在每次读时递增，恰好违反了这条"同索引稳定"约束。
+4. **OVMF 代码可能在固件运行时被映射到高 GPA**: run65 串口日志里命中的固件 I/O helper 字节（`44 24 20 e8 b0 13 00 00 8a 45 f8 eb 03 89 ca ec c9 c3`）在仓库 OVMF_CODE 和系统 `/usr/share/edk2/.../OVMF_CODE.4m.fd` 里都找不到；PCAT OVMF 在 BootDeviceSelection + PlatformBoot 阶段可能把 RTC helper 加载到 shadow ROM 或临时 RAM。
+
+### 教训
+
+1. **CMOS 0x0A UIP 不能全局翻转**: 正确语义是"out 0x70 设置索引 → 同索引多次 in 0x71 稳定 → 下一个 out 0x70 才模拟新的更新周期"。任何违反这个时序的实现都会让 EDK2 PcRtc 进 `while (UIP == 1) { ... retry }` 的死循环。
+2. **端口日志要限频且带上下文**: 在串口里无限制地打 `[CMOS] idx=X val=Y` 会淹没 bootmgr/NT 的有价值日志；但完全不打就无法知道固件到底在**读哪些寄存器**。本轮修复加了前 64 次 `0x70` 写、前 64 次 `0x71` 读、前 16 次 `0x71` 写的限频日志，每次带 `rip` + `cr3`，这样下一次如果还卡 RTC 循环，一眼就能看到固件在反复 out 什么 index。
+3. **`ld.lld` 不在 PATH 时用 `LD=ld`**: `make utsm` 默认假设 `ld.lld` 存在，但 GNU ld 也能产出可用的 ELF（只会有 LOAD segment RWX 的 warning，UTSM 自包含没有动态链接段）。
+4. **qcow2 链断了不要用 convert 硬连**: 所有中间层存在只是 backing 断了时，`qemu-img rebase -u -b <local_basename>` 可以逐层修复；但链最深层的 raw 基底（如 `deshab-wintest-full.img`）缺失时，整条链都无法启动。必须保证"完整链"的可访问性，否则就用 `qemu-img convert -O qcow2 -B none <rawbase> <newbase>` 直接从 raw 建独立盘。
+
+### 待验证
+
+本轮 UIP 修复尚未实际启动验证，原因：
+- `/root/winw1` 权限不够，无法获取原始 `win11-virtio-clean.qcow2` 基底
+- 本地 rebase 修复后仍缺 `deshab-wintest-full.img`
+- 宿主内存 ~10.8 GiB，2 个 QEMU（macOS + Windows）并存时需确保不 OOM
+
+解决入口：Windows 侧复制 clean Win11 qcow2 + deshab-esp.img 到当前可访问目录，或直接用 convert 从 ISO 新建独立基底盘。run66 启动后重点观察：
+- `[CMOS]` 日志同一 idx 下 rd val 是否稳定
+- bootmgr/winload 是否前进到 `WINBIRTH`
+- RTC 端口循环是否消失

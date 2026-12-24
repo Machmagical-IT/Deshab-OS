@@ -67,9 +67,9 @@ static void *phys_to_virt(u64 phys) {
 /* 分配一页 4KB 对齐物理页，返回物理地址；置零。 */
 static u64 ept_alloc_page(void) {
     dkm_dma_buffer buf;
-    if (dma_alloc_pages(1, EPT_PAGE_SIZE, 0x100000000ULL, &buf) != 0) {
+    if (dma_alloc_guest_pages(1, EPT_PAGE_SIZE, &buf) != 0) {
         log_error("[EPT] alloc page failed");
-        panic_full("EPT-E01 EPT PAGE ALLOC FAILED", "dma_alloc_pages failed for an ept page table page", 0);
+        panic_full("EPT-E01 EPT PAGE ALLOC FAILED", "dma_alloc_guest_pages failed for an ept page table page", 0);
         return 0;
     }
     /* dma_alloc_pages 已清零 */

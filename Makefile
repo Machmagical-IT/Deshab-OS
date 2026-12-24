@@ -31,13 +31,16 @@ CC      ?= clang
 LD      ?= ld.lld
 PYTHON  ?= python3
 PACK    ?= sudo bash
+EFI_LD  ?= lld-link
 
 ROOT    := $(CURDIR)
 SYSTEM  := $(ROOT)/SYSTEM
 ISO     := $(ROOT)/ISO
 BTMP    := $(ROOT)/.build_tmp
 
-MAKEFLAGS += -j
+# Every variant writes the same SYSTEM tree. Serialize top-level goals (also
+# for `make -j dev release`); recursive kernel/application builds can use -j.
+.NOTPARALLEL:
 
 # ---- sub-builds (each MAKEFILE outputs straight into SYSTEM/ESP/) ----
 KERNELS := CODE/UTSM
@@ -75,37 +78,44 @@ DRV_SRCS := CODE/DKM/console_fb/console_fb.c:SYSTEM/ESP/driver/console/console_f
             CODE/DKM/ps2mouse/ps2mouse.c:SYSTEM/ESP/driver/input/ps2mouse.drv \
             CODE/DKM/hda/hda.c:SYSTEM/ESP/driver/hda/hda.drv \
             CODE/DKM/shell/shell.c:SYSTEM/ESP/driver/session/shell.drv \
-            CODE/DKM/login/login.c:SYSTEM/ESP/driver/session/login.drv \
-            CODE/DKM/session/session.c:SYSTEM/ESP/driver/session/session.drv \
             CODE/cmd/main.c:SYSTEM/ESP/driver/session/cmd.drv \
             CODE/DKM/heap/heap.c:SYSTEM/ESP/driver/heap/heap.drv
 
 # Multi-source drivers (ath9k/firstinit/desktop/zts) get explicit rules below.
 DRV_OUTS := $(foreach s,$(DRV_SRCS),$(ROOT)/$(word 2,$(subst :, ,$(s))))
 DRV_OUTS += $(ROOT)/SYSTEM/ESP/driver/net/ath9k.drv \
+            $(ROOT)/SYSTEM/ESP/driver/session/login.drv \
+            $(ROOT)/SYSTEM/ESP/driver/session/session.drv \
             $(ROOT)/SYSTEM/ESP/driver/session/firstinit.drv \
             $(ROOT)/SYSTEM/ESP/driver/session/desktop.drv \
             $(ROOT)/SYSTEM/ESP/driver/misc/zts.drv
 
-.PHONY: all both dev release realtest ne kernels apps drivers \
-        inject-dev inject-release inject-realtest inject-ne \
-        iso-dev iso-release iso-realtest iso-ne clean
+VARIANTS := dev release realtest ne
+INJECT_TARGETS := $(addprefix inject-,$(VARIANTS))
+IMAGE_TARGETS := $(addprefix iso-,$(VARIANTS))
+.PHONY: all both $(VARIANTS) kernels apps drivers efi driver-hashes \
+        $(INJECT_TARGETS) $(IMAGE_TARGETS) clean
 
 # iso-* 共享 SYSTEM/ 注入点，-j 下必须串行打包
-all: kernels apps drivers
+all: kernels apps drivers efi
 	@$(MAKE) --no-print-directory iso-dev
 	@$(MAKE) --no-print-directory iso-release
 	@$(MAKE) --no-print-directory iso-realtest
 	@$(MAKE) --no-print-directory iso-ne
 	@$(MAKE) --no-print-directory inject-dev
 
-both: kernels apps drivers
+both: kernels apps drivers efi
 	@$(MAKE) --no-print-directory iso-dev
 	@$(MAKE) --no-print-directory iso-release
 	@$(MAKE) --no-print-directory inject-dev
 
 kernels:
 	@for d in $(KERNELS); do echo "[build] $$d"; $(MAKE) -C $$d -f MAKEFILE CC="$(CC)" LD="$(LD)" || exit 1; done
+
+efi:
+	@mkdir -p "$(BTMP)" "$(SYSTEM)/ESP/EFI/BOOT"
+	$(CC) -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fshort-wchar -mno-red-zone -O2 -c CODE/boot/main.c -o "$(BTMP)/boot_main.obj"
+	$(EFI_LD) /subsystem:efi_application /entry:efi_main /nodefaultlib "/out:$(SYSTEM)/ESP/EFI/BOOT/BOOTX64.EFI" "$(BTMP)/boot_main.obj"
 
 dsk-logo:
 	@if [ -f ohMyLogo.png ]; then \
@@ -134,6 +144,8 @@ $(ROOT)/$(2): $(ROOT)/$(1)
 endef
 
 $(foreach e,$(DRV_SRCS),$(eval $(call DRV_RULE,$(word 1,$(subst :, ,$(e))),$(word 2,$(subst :, ,$(e))))))
+$(ROOT)/SYSTEM/ESP/driver/session/shell.drv: CODE/shell/guest_args.h CODE/shell/windows_command.inc CODE/DKM/windows_bridge.h
+$(BTMP)/desktop_appreg.o: CODE/DKM/windows_bridge.h
 
 # ---- Multi-source drivers: compile each TU, then ld -r into one .drv ----
 ATH9K_SRCS := CODE/DKM/ath9k/ath9k.c CODE/DKM/ath9k/wpa2_crypto.c
@@ -145,14 +157,25 @@ $(ROOT)/SYSTEM/ESP/driver/net/ath9k.drv: $(ATH9K_OBJS)
 	@mkdir -p $(dir $@)
 	$(LD) -r -o $@ $(ATH9K_OBJS)
 
-FIRSTINIT_SRCS := CODE/DKM/firstinit/firstinit.c CODE/DKM/firstinit/disk_grow.c
+FIRSTINIT_SRCS := CODE/DKM/firstinit/firstinit.c
 FIRSTINIT_OBJS := $(addprefix $(BTMP)/firstinit_,$(notdir $(patsubst %.c,%.o,$(FIRSTINIT_SRCS))))
 $(FIRSTINIT_OBJS): $(BTMP)/firstinit_%.o: $(ROOT)/CODE/DKM/firstinit/%.c
 	@mkdir -p $(BTMP)
 	$(CC) $(DRV_FLAGS) -c $< -o $@
-$(ROOT)/SYSTEM/ESP/driver/session/firstinit.drv: $(FIRSTINIT_OBJS)
+$(BTMP)/security_%.o: $(ROOT)/CODE/DKM/security/%.c
+	@mkdir -p $(BTMP)
+	$(CC) $(DRV_FLAGS) -c $< -o $@
+$(BTMP)/session_login.o: $(ROOT)/CODE/DKM/login/login.c
+$(BTMP)/session_session.o: $(ROOT)/CODE/DKM/session/session.c
+$(BTMP)/session_login.o $(BTMP)/session_session.o:
+	@mkdir -p $(BTMP)
+	$(CC) $(DRV_FLAGS) -c $< -o $@
+$(ROOT)/SYSTEM/ESP/driver/session/login.drv: $(BTMP)/session_login.o $(BTMP)/security_sec_core.o
+$(ROOT)/SYSTEM/ESP/driver/session/session.drv: $(BTMP)/session_session.o $(BTMP)/security_sec_core.o
+$(ROOT)/SYSTEM/ESP/driver/session/firstinit.drv: $(FIRSTINIT_OBJS) $(BTMP)/security_sec_core.o
+$(addprefix $(ROOT)/SYSTEM/ESP/driver/session/,firstinit.drv login.drv session.drv):
 	@mkdir -p $(dir $@)
-	$(LD) -r -o $@ $(FIRSTINIT_OBJS)
+	$(LD) -r -o $@ $^
 
 DESKTOP_SRCS := CODE/desktop/appreg.c CODE/desktop/aqua_draw.c CODE/desktop/apps_builtin.c \
                 CODE/desktop/ascii_font.c CODE/desktop/blit.c CODE/desktop/compositor.c \
@@ -160,7 +183,7 @@ DESKTOP_SRCS := CODE/desktop/appreg.c CODE/desktop/aqua_draw.c CODE/desktop/apps
                 CODE/desktop/glass.c CODE/desktop/guest_banner.c CODE/desktop/input.c \
                 CODE/desktop/launcher.c CODE/desktop/launchpad.c CODE/desktop/lxc.c \
                 CODE/desktop/main.c CODE/desktop/menubar.c CODE/desktop/motion.c \
-                CODE/desktop/pages.c CODE/desktop/prank.c CODE/desktop/shell.c \
+                CODE/desktop/pages.c CODE/desktop/shell.c \
                 CODE/desktop/taskbar.c CODE/desktop/textures.c CODE/desktop/wallpaper.c \
                 CODE/desktop/wallpaper_data.c CODE/desktop/wm.c CODE/desktop/zhfont.c
 DESKTOP_OBJS := $(addprefix $(BTMP)/desktop_,$(notdir $(patsubst %.c,%.o,$(DESKTOP_SRCS))))
@@ -173,14 +196,14 @@ $(ROOT)/SYSTEM/ESP/driver/session/desktop.drv: $(DESKTOP_OBJS)
 
 ZTS_SRCS := CODE/DKM/zts/zts_api.c CODE/DKM/zts/zts_elf.c CODE/DKM/zts/zts_module.c \
             CODE/DKM/zts/zts_hotupdate.c CODE/DKM/zts/zts_store.c CODE/DKM/zts/zts_selftest.c \
-            CODE/DKM/zts/zts_main.c
+            CODE/DKM/zts/zts_main.c CODE/DKM/zts/zts_sign.c CODE/DKM/zts/security_bus.c
 ZTS_OBJS := $(addprefix $(BTMP)/zts_,$(notdir $(patsubst %.c,%.o,$(ZTS_SRCS))))
 $(ZTS_OBJS): $(BTMP)/zts_%.o: $(ROOT)/CODE/DKM/zts/%.c
 	@mkdir -p $(BTMP)
 	$(CC) $(DRV_FLAGS) -c $< -o $@
-$(ROOT)/SYSTEM/ESP/driver/misc/zts.drv: $(ZTS_OBJS)
+$(ROOT)/SYSTEM/ESP/driver/misc/zts.drv: $(ZTS_OBJS) $(BTMP)/security_sec_core.o $(BTMP)/security_audit_ring.o
 	@mkdir -p $(dir $@)
-	$(LD) -r -o $@ $(ZTS_OBJS)
+	$(LD) -r -o $@ $^
 
 utsm:
 	$(MAKE) -C CODE/UTSM -f MAKEFILE CC="$(CC)" LD="$(LD)"
@@ -189,27 +212,22 @@ dsk: dsk-logo
 	$(MAKE) -C CODE/dsk -f MAKEFILE CC="$(CC)" LD="$(LD)"
 
 # ---- config injection (mirrors build.ps1 Build-ImageVariant) ----
-inject-%:
-	@if [ -d build/configs/$* ]; then \
-	  if [ ! -f build/configs/$*/FUCK ] || [ ! -f build/configs/$*/firstInit.txt ]; then \
-	    echo "Missing FUCK/firstInit.txt template in build/configs/$*"; exit 1; fi; \
-	  cp build/configs/$*/FUCK SYSTEM/ESP/system/deshab64/FUCK; \
-	  cp build/configs/$*/firstInit.txt SYSTEM/ESP/system/user/use/firstInit.txt; \
-	  echo "[build] Injected config variant=$* (FUCK + firstInit.txt)"; \
-	else \
-	  echo "[build] WARN: configs/$* absent, packaging SYSTEM as-is"; \
-	fi
+$(INJECT_TARGETS): inject-%:
+	@cp build/configs/$*/FUCK "$(SYSTEM)/ESP/system/deshab64/FUCK"
+	@cp build/configs/$*/firstInit.txt "$(SYSTEM)/ESP/system/user/use/firstInit.txt"
+	@echo "[build] Injected config variant=$* (FUCK + firstInit.txt)"
+
+driver-hashes:
+	$(PYTHON) "$(ROOT)/tools/build/driver_hashes.py" "$(SYSTEM)/ESP"
 
 # ---- pack: GPT p1 FAT32 ESP + p2 ext4 (CODE/linux/pack_system_image.sh) ----
-iso-%: inject-%
+$(IMAGE_TARGETS): iso-%: inject-% driver-hashes
 	@mkdir -p $(ISO)
 	$(PACK) $(ROOT)/CODE/linux/pack_system_image.sh $(SYSTEM) $(ISO)/deshab-$*.img
 	@echo "[build] $* image done: $(ISO)/deshab-$*.img"
 
-dev: kernels apps drivers iso-dev
-release: kernels apps drivers iso-release
-realtest: kernels apps drivers iso-realtest
-ne: kernels apps drivers iso-ne
+$(VARIANTS): kernels apps drivers efi
+	@$(MAKE) --no-print-directory iso-$@
 
 clean:
 	@for d in $(KERNELS) $(APPS); do $(MAKE) -C $$d -f MAKEFILE clean >/dev/null 2>&1 || true; done

@@ -59,6 +59,7 @@
 #define VMCS_VM_EXIT_MSR_LOAD_ADDR       0x2008
 #define VMCS_VM_ENTRY_MSR_LOAD_ADDR      0x200A
 #define VMCS_TSC_OFFSET                  0x2010
+#define VMCS_VIRTUAL_APIC_PAGE_ADDR      0x2012
 #define VMCS_EPT_POINTER                 0x201A
 #define VMCS_VM_EXIT_MSR_STORE_COUNT     0x400E
 #define VMCS_VM_EXIT_MSR_LOAD_COUNT      0x4010
@@ -190,6 +191,8 @@
 #define VMCS_VM_ENTRY_INTERRUPT_INFO     0x4016
 #define VMCS_VM_ENTRY_EXCEPTION_ERROR    0x4018
 #define VMCS_SECONDARY_VM_EXEC_CONTROL   0x401E
+#define VMCS_PLE_GAP                     0x4020
+#define VMCS_PLE_WINDOW                  0x4022
 
 /* ===== Pin-based controls ===== */
 #define PIN_EXT_INTERRUPT_EXITING        (1ULL << 0)
@@ -208,6 +211,7 @@
 #define CPU_BASED_CR3_STORE_EXITING      (1ULL << 16)
 #define CPU_BASED_CR8_LOAD_EXITING       (1ULL << 19)
 #define CPU_BASED_CR8_STORE_EXITING      (1ULL << 20)
+#define CPU_BASED_TPR_SHADOW             (1ULL << 21)
 #define CPU_BASED_MOV_DR_EXITING         (1ULL << 23)
 #define CPU_BASED_UNCOND_IO_EXITING      (1ULL << 24)
 #define CPU_BASED_USE_IO_BITMAPS         (1ULL << 25)
@@ -220,6 +224,7 @@
 #define SEC_EXEC_ENABLE_RDTSCP           (1ULL << 3)
 #define SEC_EXEC_ENABLE_VPID             (1ULL << 5)
 #define SEC_EXEC_UNRESTRICTED_GUEST      (1ULL << 7)
+#define SEC_EXEC_ENABLE_PAUSE_LOOP_EXIT  (1ULL << 10)
 #define SEC_EXEC_MONITOR_TRAP_FLAG       (1ULL << 26)
 
 /* ===== VM-exit controls ===== */
@@ -229,8 +234,13 @@
 #define VM_EXIT_ACK_INTR_ON_EXIT         (1ULL << 15)
 #define VM_EXIT_SAVE_GUEST_EFER          (1ULL << 20)
 #define VM_EXIT_LOAD_HOST_EFER           (1ULL << 21)
-#define VM_EXIT_SAVE_CET_STATE           (1ULL << 28)
-#define VM_EXIT_LOAD_CET_STATE           (1ULL << 29)
+/* Intel SDM Vol 3D Table 25-7: bit 28 = load CET state, bit 29 = load PKRS.
+ * There is no "save CET state" VM-exit control; guest CET state is saved
+ * unconditionally on VM exit.  Old values swapped the two controls, so the
+ * CET VMCS path was silently disabled (bit29 unsupported) or enabled PKRS
+ * instead of CET (bit29 supported). */
+#define VM_EXIT_LOAD_CET_STATE           (1ULL << 28)
+#define VM_EXIT_LOAD_PKRS                (1ULL << 29)
 
 /* ===== VM-entry controls ===== */
 #define VM_ENTRY_LOAD_DEBUG_CONTROLS     (1ULL << 2)
@@ -238,12 +248,16 @@
 #define VM_ENTRY_LOAD_GUEST_EFER         (1ULL << 15)
 #define VM_ENTRY_LOAD_CET_STATE          (1ULL << 20)
 
-#define VMCS_GUEST_S_CET                 0x2828
-#define VMCS_GUEST_SSP                   0x282A
-#define VMCS_GUEST_INTR_SSP_TABLE        0x282C
-#define VMCS_HOST_S_CET                  0x2C28
-#define VMCS_HOST_SSP                    0x2C2A
-#define VMCS_HOST_INTR_SSP_TABLE         0x2C2C
+/* Intel SDM Vol 3D Appendix H: guest CET fields live in the 0x68xx
+ * natural-width guest-state block; host CET fields live at 0x6C18..0x6C1C.
+ * The old 0x28xx/0x2Cxx encodings were unsupported VMCS components, so every
+ * VMWRITE silently failed (VM-instruction error 12) and the fields stayed 0. */
+#define VMCS_GUEST_S_CET                 0x6828
+#define VMCS_GUEST_SSP                   0x682A
+#define VMCS_GUEST_INTR_SSP_TABLE        0x682C
+#define VMCS_HOST_S_CET                  0x6C18
+#define VMCS_HOST_SSP                    0x6C1A
+#define VMCS_HOST_INTR_SSP_TABLE         0x6C1C
 
 /* ===== Exit reasons ===== */
 #define EXIT_EXCEPTION_NMI               0
@@ -259,6 +273,7 @@
 #define EXIT_ENTRY_FAIL_MSR_LOADING      34
 #define EXIT_MONITOR                     39
 #define EXIT_MWAIT                       36
+#define EXIT_PAUSE                       40
 #define EXIT_VMCALL                      18
 #define EXIT_VMCLEAR                     19
 #define EXIT_VMLAUNCH                    20
@@ -319,6 +334,9 @@ int vmx_vmcs_load(u64 phys);
 int vmx_vmcs_clear(u64 phys);  /* P8.4: VMCLEAR before VMLAUNCH */
 u64 vmx_vmcs_read(u64 field);
 void vmx_vmcs_write(u64 field, u64 value);
+/* 带状态返回的 VMWRITE。返回 0 成功（CF=0 且 ZF=0）；-1 = VMfailValid/Invalid
+ * （不支持该 VMCS 组件、只读组件或 current-VMCS 无效）。 */
+int vmx_vmcs_write_checked(u64 field, u64 value);
 /* P8.5: 带状态返回的 VMREAD。
  * 返回 0 成功（CF=0 且 ZF=0）；-1 = VMfailValid/VMfailInvalid
  * （此时 *value 未更新，多为 current-VMCS 无效）。 */

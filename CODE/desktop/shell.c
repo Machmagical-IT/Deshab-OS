@@ -478,6 +478,9 @@ int handle_key(u8 sc) {
     /* F4 = Launchpad（macOS 同键） */
     if (g_fluent && sc == 0x3E) { launchpad_toggle(); return 1; }
 
+    /* F3 = 切回 3D 房间桌面（P2） */
+    if (sc == 0x3D) { voxel3d_enter(); return 1; }
+
     /* 顶栏下拉菜单（Esc 收起，打开期间吞键） */
     if (menubar_key(sc)) return 1;
 

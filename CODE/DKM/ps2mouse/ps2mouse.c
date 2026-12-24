@@ -264,7 +264,11 @@ static int mouse_irq12_handler(u8 irq) {
         g_pkt_idx = 0;
 
         u8 f = g_pkt[0];
-        if (g_vmmouse) continue;               /* QEMU 伪包（dx=1），只当通知 */
+        /* vmmouse 绝对模式下 QEMU 会发一个伪 PS/2 包作队列通知，真正的
+         * 绝对坐标由末尾 vmmouse_drain() 覆盖。但 QEMU SDL 没有绝对指针
+         * 设备时（query-mice absolute=false）只投递相对 PS/2 包，若在此
+         * 丢弃所有 PS/2 包，宿主移动鼠标时 guest 光标完全不动。保留相对
+         * 解码：绝对队列为空时相对包生效，有数据时 drain 再覆盖为绝对坐标。 */
         if (f & 0xC0) {                        /* X/Y 溢出位：丢包 */
             g_mouse_state.overflow_count++;
             continue;

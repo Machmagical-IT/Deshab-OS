@@ -10,6 +10,15 @@
 #define DMA_BITMAP_PAGES (DMA_LOW_MAX_PHYS / PAGE_SIZE)   /* 1,048,576 页 */
 #define DMA_BITMAP_WORDS (DMA_BITMAP_PAGES / 64ULL)       /* 每 word 覆盖 64 页 */
 
+/* 低 4G 池里必须留给定设备 DMA 的页数（64 MiB）。
+ *
+ * run49 的失败链：Windows guest 的 RAM 按需映射（EPT violation → 
+ * dma_alloc_guest_pages）在高池耗尽后继续吃低 4G 池，把 g_free_pages 压到 0；
+ * 紧接着 virtio/ahci 需要 1 页 DMA 缓冲时走 dma_alloc_pages 直接 panic
+ * （MM-E22），整机在 LogonUI 前停机。低 4G 池是真设备唯一可用的缓冲区
+ * 来源，所以 guest RAM 的兜底分配不允许侵入这块保留区。 */
+#define DMA_LOW_RESERVE_PAGES 16384ULL           /* 64 MiB */
+
 extern volatile struct limine_memmap_request g_memmap_request;
 extern volatile struct limine_hhdm_request g_hhdm_request;
 
@@ -124,11 +133,16 @@ void dma_init(void) {
     log_info("[DMA] init ok");
     log_hex64("[DMA] free pages=", g_free_pages);
     log_hex64("[DMA] first free phys=", g_lowest_free_index * PAGE_SIZE);
+    log_hex64("[DMA] low reserve pages=", DMA_LOW_RESERVE_PAGES);
     log_hex64("[DMA] high region start=", g_high_start);
     log_hex64("[DMA] high region size=", g_high_end > g_high_start ? g_high_end - g_high_start : 0);
 }
 
-int dma_alloc_pages(u64 page_count, u64 alignment, u64 max_phys, dkm_dma_buffer *out) {
+/* 低 4G 位图分配核心。floor_free_pages > 0 时，分配后低池剩余页数不得低于
+ * 该值——供 dma_alloc_guest_pages 的 guest RAM 兜底分配使用，避免它把
+ * 真设备 DMA 的保留区吃光。floor_free_pages == 0 即原来的“能吃光低池”语义。 */
+static int dma_alloc_low_pages(u64 page_count, u64 alignment, u64 max_phys,
+                               u64 floor_free_pages, dkm_dma_buffer *out) {
     if (!out || page_count == 0 || !g_dma_ready) return -1;
     if (page_count > DMA_BITMAP_PAGES) return -3;
     /* 真机安全: max_phys 参数上限为低 4G (DMA bitmap 只覆盖低 4G)。
@@ -142,6 +156,15 @@ int dma_alloc_pages(u64 page_count, u64 alignment, u64 max_phys, dkm_dma_buffer 
     if (align_pages == 0) align_pages = 1;
 
     utsm_spin_lock(&g_dma_lock);
+    if (g_free_pages < page_count + floor_free_pages) {
+        u64 free_pages = g_free_pages;
+        utsm_spin_unlock(&g_dma_lock);
+        log_warn("[DMA] low pool below reserve");
+        log_hex64("[DMA] req pages=", page_count);
+        log_hex64("[DMA] free pages=", free_pages);
+        log_hex64("[DMA] reserve pages=", floor_free_pages);
+        return -2;
+    }
     u64 max_index = max_phys / PAGE_SIZE;
     u64 start = g_lowest_free_index;
     start = (start / align_pages) * align_pages;
@@ -156,6 +179,15 @@ int dma_alloc_pages(u64 page_count, u64 alignment, u64 max_phys, dkm_dma_buffer 
         for (u64 j = 0; j < page_count; j++) bitmap_mark_used(base + j);
         g_free_pages -= page_count;
 
+        /* 推进最低空闲页提示。成功分配后若不更新，下一次 alloc 仍从
+         * 1MiB 起逐页扫描整个已用前缀；Windows 按需映射数万 guest 页时，
+         * 这会把每次单页分配放大成近似 O(已分配页数)。无论本次 base 是否
+         * 因对齐/连续页检查而越过 hint，都从 hint 跳过连续已用页；若 hint
+         * 是因大块连续分配失败而保留的空闲碎片，循环立即停止，不会跳过它。 */
+        while (g_lowest_free_index < DMA_BITMAP_PAGES &&
+               !bitmap_is_free(g_lowest_free_index))
+            g_lowest_free_index++;
+
         u64 phys = base * PAGE_SIZE;
         out->phys = phys;
         out->virt = (void *)(g_hhdm_offset + phys);
@@ -167,6 +199,14 @@ int dma_alloc_pages(u64 page_count, u64 alignment, u64 max_phys, dkm_dma_buffer 
         return 0;
     }
     utsm_spin_unlock(&g_dma_lock);
+
+    return -2;
+}
+
+int dma_alloc_pages(u64 page_count, u64 alignment, u64 max_phys, dkm_dma_buffer *out) {
+    int rc = dma_alloc_low_pages(page_count, alignment, max_phys, 0, out);
+    if (rc == 0) return 0;
+    if (rc == -1 || rc == -3) return rc;
 
     log_warn("[DMA] alloc failed");
     log_hex64("[DMA] req pages=", page_count);
@@ -196,8 +236,12 @@ int dma_alloc_high_pages(u64 page_count, u64 alignment, dkm_dma_buffer *out) {
         return -2;
     }
 
+    u64 old_high_next = g_high_next;
     g_high_next = end;
+    u64 high_remaining = g_high_end - end;
     utsm_spin_unlock(&g_dma_lock);
+    if ((old_high_next >> 26) != (end >> 26))
+        log_hex64("[DMA] high remaining bytes=", high_remaining);
     out->phys = next;
     out->virt = (void *)(g_hhdm_offset + next);
     out->size = page_count * PAGE_SIZE;
@@ -205,6 +249,17 @@ int dma_alloc_high_pages(u64 page_count, u64 alignment, dkm_dma_buffer *out) {
     u8 *p = (u8 *)out->virt;
     for (u64 i = 0; i < out->size; i++) p[i] = 0;
     return 0;
+}
+
+int dma_alloc_guest_pages(u64 page_count, u64 alignment, dkm_dma_buffer *out) {
+    /* guest RAM/EPT 页表由宿主 CPU 经 HHDM 访问，或经 EPT 转换后供 guest
+     * 使用，不受真实设备 32-bit DMA 限制。高池不足时仍可使用低 4G 碎片；
+     * 但低 4G 池里的 DMA_LOW_RESERVE_PAGES 必须留给真设备 DMA，因此这里
+     * 带 floor 调用、失败只返回 -2（不 panic），把“guest RAM 无处可放”
+     * 暴露给调用方（vmexit/ept），由上层决定如何终止 guest。 */
+    if (dma_alloc_high_pages(page_count, alignment, out) == 0) return 0;
+    return dma_alloc_low_pages(page_count, alignment, 0,
+                               DMA_LOW_RESERVE_PAGES, out);
 }
 
 static const dkm_dma_api g_dma_api = {

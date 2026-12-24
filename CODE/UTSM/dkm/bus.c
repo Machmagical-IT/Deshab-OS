@@ -41,10 +41,28 @@ const ini_config *utsm_boot_cfg_get(void);
 /* kernel/dsk_loader.c 提供：probe 缓冲描述 getter（P4b kern.probe.info 后端） */
 const void *utsm_probe_info_get(void);
 
+typedef struct {
+    char name[32];
+    u64 image_start;
+    u64 image_end;
+    u32 rule_count;
+    u32 trusted;
+    const struct dkm_driver_desc *desc;
+    char rules[DKM_BUS_MAX_RULES][DKM_BUS_RULE_LEN];
+    dkm_bus_api api;
+    dkm_kernel_api kernel_api;
+} bus_caller;
+
 static dkm_bus_service g_services[DKM_BUS_MAX_SERVICES];
 static u32 g_service_count;
 static struct dkm_driver_handle *g_current_provider; /* NULL = 内核 */
 static volatile int g_bus_frozen;   /* guest_runner 启动后总线只读 */
+static bus_caller g_callers[DKM_BUS_MAX_CALLERS];
+static u32 g_caller_count;
+static dkm_bus_api g_unknown_api;
+static dkm_kernel_api g_unknown_kernel_api;
+static u32 g_policy_mode = DKM_BUS_POLICY_AUDIT;
+static int g_policy_selftest_no_panic;
 
 /* 冻结总线：之后 register/unregister 一律 BUS-E06 panic。
  * probe 仍可被 AP/BSP 并发调用（只读）。 */
@@ -80,9 +98,264 @@ static int bus_find(const char *name) {
     return -1;
 }
 
-/* ---- 总线原语（BUS-E 全部 panic，零降级） ---- */
+static bus_caller *bus_caller_by_name(const char *name) {
+    if (!name) return 0;
+    for (u32 i = 0; i < g_caller_count; i++) {
+        if (bus_streq(g_callers[i].name, name)) return &g_callers[i];
+    }
+    return 0;
+}
 
-static int bus_register_impl(const char *name, u32 version, void *fn) {
+static bus_caller *bus_caller_by_pc(u64 pc) {
+    for (u32 i = 0; i < g_caller_count; i++) {
+        if (pc >= g_callers[i].image_start && pc < g_callers[i].image_end)
+            return &g_callers[i];
+    }
+    return 0;
+}
+
+static int bus_rule_match(const char *service, const char *rule) {
+    usize len = 0;
+    while (rule[len]) len++;
+    if (len && rule[len - 1] == '*') {
+        usize prefix_len = len - 1;
+        for (usize i = 0; i < prefix_len; i++)
+            if (service[i] != rule[i]) return 0;
+        return 1;
+    }
+    return bus_streq(service, rule);
+}
+
+static int bus_unregister_for(bus_caller *caller, int kernel_view,
+                              const char *name);
+
+/* 仅检查 manifest 规则，不产生审计日志或 panic。 */
+static int bus_rule_allows(const bus_caller *caller, const char *service) {
+    if (!caller || !service || !service[0]) return 0;
+    if (caller->trusted) return 1;
+    for (u32 i = 0; i < caller->rule_count; i++) {
+        if (bus_rule_match(service, caller->rules[i])) return 1;
+    }
+    return 0;
+}
+
+/* count/at 是只读枚举，不得通过“序号 + fn”绕过 lookup/probe 授权。
+ * 审计模式只对显式 lookup/probe 放行；枚举始终只列白名单内服务。 */
+static int bus_service_visible(bus_caller *caller, int kernel_view,
+                               const char *service) {
+    if (kernel_view) return 1;
+    return bus_rule_allows(caller, service);
+}
+
+static int bus_authorize(bus_caller *caller, int kernel_view,
+                         const char *service, int probe) {
+    (void)probe;
+    if (!service || !service[0]) return 0;
+    /* 内核显式视图不受 manifest 限制；外部默认视图找不到返回地址时
+     * 必须按 unknown 处理，否则未登记驱动/跨模块跳板可绕过规则。 */
+    if (!caller && kernel_view) return 1;
+    if (!caller) {
+        if (g_policy_mode != DKM_BUS_POLICY_ENFORCE) {
+            log_warn("[BUS-AUDIT] unknown caller allowed in audit mode");
+            return 1;
+        }
+        log_error("[BUS-AUDIT] caller=<unknown>");
+        log_error("[BUS-AUDIT] service=");
+        log_info(service ? service : "(null)");
+        if (!g_policy_selftest_no_panic) {
+            panic_full("BUS-E07 UNKNOWN CALLER",
+                       "dkm_bus: external caller image is not registered", 0);
+        }
+        return 0;
+    }
+    if (bus_rule_allows(caller, service)) return 1;
+
+    log_error("[BUS-AUDIT] caller=");
+    log_info(caller->name);
+    log_error("[BUS-AUDIT] service=");
+    log_info(service ? service : "(null)");
+    if (g_policy_mode == DKM_BUS_POLICY_ENFORCE) {
+        if (!g_policy_selftest_no_panic) {
+            panic_full("BUS-E07 SERVICE ACCESS DENIED",
+                       "dkm_bus: caller not authorized by manifest allowed_services", 0);
+        }
+        return 0;
+    }
+    log_warn("[BUS-AUDIT] dev audit mode: allowed; add manifest rule before release");
+    return 1;
+}
+
+int dkm_bus_selftest_check(const char *caller_name, const char *service, int probe) {
+    bus_caller *c = bus_caller_by_name(caller_name);
+    return bus_authorize(c, 0, service, probe) ? 0 : -1;
+}
+
+static void bus_selftest_service_fn(void) {
+}
+
+int dkm_bus_policy_selftest(void) {
+    static const char *rules[] = { "kern.log.info", "kern.guest.*" };
+    int saved_mode = (int)g_policy_mode;
+    int saved_no_panic = g_policy_selftest_no_panic;
+    g_policy_selftest_no_panic = 1;
+    int fail_line = 0;
+    bus_caller *test_ca = 0;
+    bus_caller *test_cb = 0;
+    u32 services_before = g_service_count;
+    if (dkm_bus_register_caller("selftest-limited", (const void *)0x700000, 0x1000,
+                                rules, 2, 0) < 0 ||
+        dkm_bus_register_caller("selftest-trusted", (const void *)0x701000, 0x1000,
+                                0, 0, 1) < 0) return __LINE__;
+    g_policy_mode = DKM_BUS_POLICY_ENFORCE;
+    if (dkm_bus_selftest_check("selftest-limited", "kern.log.info", 1) != 0) {
+        fail_line = __LINE__; goto out;
+    }
+    if (dkm_bus_selftest_check("selftest-limited", "kern.guest.start", 1) != 0) {
+        fail_line = __LINE__; goto out;
+    }
+    if (dkm_bus_selftest_check("selftest-limited", "srv.fs.fat32.write_root_file", 1) == 0) {
+        fail_line = __LINE__; goto out;
+    }
+    if (dkm_bus_selftest_check("selftest-trusted", "srv.any.service", 1) != 0) {
+        fail_line = __LINE__; goto out;
+    }
+    /* unknown 名称不会命中临时 caller；直接验证 enforce 下空规则拒绝。 */
+    if (dkm_bus_register_caller("selftest-empty", (const void *)0x702000, 0x1000,
+                                0, 0, 0) < 0 ||
+        dkm_bus_selftest_check("selftest-empty", "srv.fs.fat32.read_path", 1) == 0) {
+        fail_line = __LINE__; goto out;
+    }
+    /* NULL caller 模拟未登记镜像/无法识别的返回地址，不得享受内核豁免。 */
+    if (dkm_bus_selftest_check(0, "srv.fs.fat32.read_path", 1) == 0) {
+        fail_line = __LINE__; goto out;
+    }
+    {
+        const dkm_bus_api *limited = dkm_bus_api_for_caller("selftest-limited");
+        const dkm_bus_api *unknown = dkm_bus_api_for_caller("selftest-missing");
+        const dkm_bus_api *kernel = dkm_bus_get_api();
+        bus_caller *limited_caller = bus_caller_by_name("selftest-limited");
+        u32 visible = limited->count();
+        int saw_guest_start = 0;
+        int saw_log_info = 0;
+        int saw_denied = 0;
+        if (!limited_caller || visible != 3 || kernel->count() <= visible ||
+            limited->at(3) != 0 || unknown->count() != 0 || unknown->at(0) != 0) {
+            fail_line = __LINE__; goto out;
+        }
+        for (u32 i = 0; i < visible; i++) {
+            const dkm_bus_service *s = limited->at(i);
+            if (!s || !s->name[0]) { fail_line = __LINE__; goto out; }
+            if (bus_streq(s->name, "kern.guest.start")) saw_guest_start = 1;
+            if (bus_streq(s->name, "kern.log.info")) saw_log_info = 1;
+            if (!bus_rule_allows(limited_caller, s->name)) saw_denied = 1;
+        }
+        if (!saw_guest_start || !saw_log_info || saw_denied) {
+            fail_line = __LINE__; goto out;
+        }
+        {
+            void *fn = 0;
+            u32 ver = 0;
+            if (limited->probe("kern.log.info", &fn, &ver) != 0 || !fn ||
+                limited->probe("kern.log.warn", &fn, &ver) == 0) {
+                fail_line = __LINE__; goto out;
+            }
+        }
+        g_policy_mode = DKM_BUS_POLICY_AUDIT;
+        if (limited->count() != 3 || limited->at(3) != 0) {
+            fail_line = __LINE__; goto out;
+        }
+        g_policy_mode = DKM_BUS_POLICY_ENFORCE;
+        /* 重名登记必须失败，且不能通过第二次声明把原 caller 改成 trusted。 */
+        if (dkm_bus_register_caller("selftest-limited", (const void *)0x700000,
+                                    0x1000, 0, 0, 1) >= 0) {
+            fail_line = __LINE__; goto out;
+        }
+        if (dkm_bus_selftest_check("selftest-limited", "kern.log.warn", 1) == 0 ||
+            limited->count() != 3) {
+            fail_line = __LINE__; goto out;
+        }
+    }
+    /* 非 init 期注册/注销：g_current_provider 必须为空，身份只能来自持久 caller。 */
+    {
+        static dkm_driver_desc test_desc_a;
+        static dkm_driver_desc test_desc_b;
+        const dkm_bus_api *a = dkm_bus_api_for_caller("selftest-limited");
+        const dkm_bus_api *b = dkm_bus_api_for_caller("selftest-empty");
+        const dkm_bus_api *unknown = dkm_bus_api_for_caller("selftest-missing");
+        test_ca = bus_caller_by_name("selftest-limited");
+        test_cb = bus_caller_by_name("selftest-empty");
+        if (!test_ca || !test_cb || !a || !b || !unknown) { fail_line = __LINE__; goto out; }
+        test_ca->desc = &test_desc_a;
+        test_cb->desc = &test_desc_b;
+        g_current_provider = 0;
+        if (a->register_service("kern.illegal", 1, (void *)bus_selftest_service_fn) == 0) {
+            fail_line = __LINE__; goto out;
+        }
+        if (a->register_service("srv.selftest.provider", 1, (void *)bus_selftest_service_fn) != 0) {
+            fail_line = __LINE__; goto out;
+        }
+        if (b->unregister_service("srv.selftest.provider") == 0) {
+            fail_line = __LINE__; goto out;
+        }
+        if (a->unregister_service("srv.selftest.provider") != 0) {
+            fail_line = __LINE__; goto out;
+        }
+        test_desc_a.flags = DKM_F_NO_UNLOAD;
+        if (a->register_service("srv.selftest.permanent", 1, (void *)bus_selftest_service_fn) != 0 ||
+            a->unregister_service("srv.selftest.permanent") == 0) {
+            fail_line = __LINE__; goto out;
+        }
+        test_desc_a.flags = 0;
+        test_ca->desc = 0;
+        test_cb->desc = 0;
+        if (unknown->register_service("srv.unknown", 1, (void *)bus_selftest_service_fn) == 0 ||
+            unknown->unregister_service("srv.unknown") == 0) {
+            fail_line = __LINE__; goto out;
+        }
+    }
+out:
+    /* 失败分支也不能留下测试服务或栈/静态 desc 悬垂引用。 */
+    if (bus_find("srv.selftest.provider") >= 0)
+        bus_unregister_for(0, 1, "srv.selftest.provider");
+    if (bus_find("srv.selftest.permanent") >= 0) {
+        int idx = bus_find("srv.selftest.permanent");
+        if (idx >= 0) {
+            /* 仅清理本轮自测项：解除 permanent 与测试 desc 归属后由 kernel 移除。 */
+            g_services[idx].flags = 0;
+            g_services[idx].provider = 0;
+        }
+        bus_unregister_for(0, 1, "srv.selftest.permanent");
+    }
+    if (test_ca) test_ca->desc = 0;
+    if (test_cb) test_cb->desc = 0;
+    g_current_provider = 0;
+    if (fail_line == 0 &&
+        (g_service_count != services_before ||
+         bus_find("srv.selftest.provider") >= 0 ||
+         bus_find("srv.selftest.permanent") >= 0)) {
+        fail_line = __LINE__;
+    }
+    g_policy_selftest_no_panic = saved_no_panic;
+    g_policy_mode = (u32)saved_mode;
+    log_hex64("[BUS] policy selftest fail_line=", (u64)(i64)fail_line);
+    return fail_line;
+}
+
+/* ---- 总线原语（BUS-E 全部 panic，零降级；仅策略自测可收集错误） ---- */
+
+static int bus_violation(const char *symbol, const char *msg) {
+    if (!g_policy_selftest_no_panic) panic_full(symbol, msg, 0);
+    return -1;
+}
+
+static int bus_register_for(bus_caller *caller, int kernel_view,
+                            const char *name, u32 version, void *fn) {
+    const dkm_driver_desc *provider_desc = kernel_view ? 0
+        : (caller ? caller->desc : 0);
+    if (!kernel_view && !provider_desc) {
+        return bus_violation("BUS-E09 UNIDENTIFIED CALLER",
+                             "dkm_bus: external register requires a registered active caller");
+    }
     if (g_bus_frozen) {
         panic_full("BUS-E06 BUS FROZEN",
                    "dkm_bus: service registration after the bus was frozen for the AP guest runner", 0);
@@ -113,14 +386,13 @@ static int bus_register_impl(const char *name, u32 version, void *fn) {
                    "dkm_bus: service name must start with kern. or srv.", 0);
         return -1;
     }
-    if (is_kern && g_current_provider != 0) {
+    if (is_kern && !kernel_view) {
         log_error("[BUS] module tried to register kern.*: ");
         log_info(name);
-        panic_full("BUS-E01 INVALID SERVICE NAME",
-                   "dkm_bus: only the kernel may register kern.* services", 0);
-        return -1;
+        return bus_violation("BUS-E01 INVALID SERVICE NAME",
+                             "dkm_bus: only the kernel may register kern.* services");
     }
-    if (is_srv && g_current_provider == 0) {
+    if (is_srv && kernel_view) {
         log_error("[BUS] kernel tried to register srv.*: ");
         log_info(name);
         panic_full("BUS-E01 INVALID SERVICE NAME",
@@ -147,10 +419,10 @@ static int bus_register_impl(const char *name, u32 version, void *fn) {
     s->fn = fn;
     /* 存 desc 而非 handle：loader 的 handle 是栈局部（init 返回即悬垂），
      * desc 在驱动镜像内存里持久；注销校验按 desc 指针判身份。 */
-    s->provider = g_current_provider ? g_current_provider->desc : 0;
+    s->provider = provider_desc;
     if (is_kern) {
         s->flags = DKM_BUS_F_KERNEL;
-    } else if (g_current_provider && (g_current_provider->flags & DKM_F_NO_UNLOAD)) {
+    } else if (provider_desc && (provider_desc->flags & DKM_F_NO_UNLOAD)) {
         s->flags = DKM_BUS_F_NO_UNLOAD;
     } else {
         s->flags = 0;
@@ -162,29 +434,33 @@ static int bus_register_impl(const char *name, u32 version, void *fn) {
     return 0;
 }
 
-static int bus_unregister_impl(const char *name) {
+static int bus_unregister_for(bus_caller *caller, int kernel_view,
+                              const char *name) {
+    const dkm_driver_desc *provider_desc = kernel_view ? 0
+        : (caller ? caller->desc : 0);
+    if (!kernel_view && !provider_desc) {
+        return bus_violation("BUS-E09 UNIDENTIFIED CALLER",
+                             "dkm_bus: external unregister requires a registered active caller");
+    }
     int idx = name ? bus_find(name) : -1;
     if (idx < 0) {
         log_error("[BUS] unregister unknown service: ");
         log_info(name ? name : "(null)");
-        panic_full("BUS-E05 UNREGISTER VIOLATION",
-                   "dkm_bus: unregister of unknown service", 0);
-        return -1;
+        return bus_violation("BUS-E05 UNREGISTER VIOLATION",
+                             "dkm_bus: unregister of unknown service");
     }
     dkm_bus_service *s = &g_services[idx];
     if (s->flags & (DKM_BUS_F_KERNEL | DKM_BUS_F_NO_UNLOAD)) {
         log_error("[BUS] unregister of permanent service: ");
         log_info(name);
-        panic_full("BUS-E05 UNREGISTER VIOLATION",
-                   "dkm_bus: F_KERNEL/F_NO_UNLOAD service cannot be unregistered", 0);
-        return -1;
+        return bus_violation("BUS-E05 UNREGISTER VIOLATION",
+                             "dkm_bus: F_KERNEL/F_NO_UNLOAD service cannot be unregistered");
     }
-    if (s->provider != (g_current_provider ? g_current_provider->desc : 0)) {
+    if (s->provider != provider_desc) {
         log_error("[BUS] unregister by non-provider: ");
         log_info(name);
-        panic_full("BUS-E05 UNREGISTER VIOLATION",
-                   "dkm_bus: only the provider may unregister its service", 0);
-        return -1;
+        return bus_violation("BUS-E05 UNREGISTER VIOLATION",
+                             "dkm_bus: only the provider may unregister its service");
     }
     /* 紧缩（顺序无关紧要，表小） */
     for (u32 i = (u32)idx; i + 1 < g_service_count; i++) {
@@ -196,7 +472,9 @@ static int bus_unregister_impl(const char *name) {
     return 0;
 }
 
-static int bus_lookup_impl(const char *name, void **out_fn, u32 *out_version) {
+static int bus_lookup_for(bus_caller *caller, int kernel_view,
+                          const char *name, void **out_fn, u32 *out_version) {
+    if (!bus_authorize(caller, kernel_view, name, 0)) return -1;
     int idx = name ? bus_find(name) : -1;
     if (idx < 0) {
         log_error("[BUS] lookup miss: ");
@@ -210,7 +488,9 @@ static int bus_lookup_impl(const char *name, void **out_fn, u32 *out_version) {
     return 0;
 }
 
-static int bus_probe_impl(const char *name, void **out_fn, u32 *out_version) {
+static int bus_probe_for(bus_caller *caller, int kernel_view,
+                         const char *name, void **out_fn, u32 *out_version) {
+    if (!bus_authorize(caller, kernel_view, name, 1)) return -1;
     int idx = name ? bus_find(name) : -1;
     if (idx < 0) return -1;
     if (out_fn) *out_fn = g_services[idx].fn;
@@ -218,32 +498,291 @@ static int bus_probe_impl(const char *name, void **out_fn, u32 *out_version) {
     return 0;
 }
 
-static u32 bus_count_impl(void) {
-    return g_service_count;
+static u32 bus_count_for(bus_caller *caller, int kernel_view) {
+    u32 visible = 0;
+    for (u32 i = 0; i < g_service_count; i++) {
+        if (bus_service_visible(caller, kernel_view, g_services[i].name))
+            visible++;
+    }
+    return visible;
 }
 
-static const dkm_bus_service *bus_at_impl(u32 index) {
-    if (index >= g_service_count) return 0;
-    return &g_services[index];
+static const dkm_bus_service *bus_at_for(bus_caller *caller, int kernel_view,
+                                         u32 index) {
+    for (u32 i = 0; i < g_service_count; i++) {
+        if (!bus_service_visible(caller, kernel_view, g_services[i].name))
+            continue;
+        if (index == 0) return &g_services[i];
+        index--;
+    }
+    return 0;
+}
+
+static int bus_lookup_impl(const char *name, void **out_fn, u32 *out_version) {
+    bus_caller *caller = bus_caller_by_pc((u64)__builtin_return_address(0));
+    if (!caller && g_current_provider) caller = bus_caller_by_name(g_current_provider->desc->name);
+    return bus_lookup_for(caller, 0, name, out_fn, out_version);
+}
+
+static int bus_probe_impl(const char *name, void **out_fn, u32 *out_version) {
+    bus_caller *caller = bus_caller_by_pc((u64)__builtin_return_address(0));
+    if (!caller && g_current_provider) caller = bus_caller_by_name(g_current_provider->desc->name);
+    return bus_probe_for(caller, 0, name, out_fn, out_version);
+}
+
+/* 每个 caller 一组无 cookie thunk，保持 dkm_bus_api 的函数指针 ABI。 */
+#define BUS_CALLER_THUNK(n) \
+    static int bus_lookup_##n(const char *name, void **fn, u32 *ver) { \
+        return bus_lookup_for(&g_callers[n], 0, name, fn, ver); \
+    } \
+    static int bus_probe_##n(const char *name, void **fn, u32 *ver) { \
+        return bus_probe_for(&g_callers[n], 0, name, fn, ver); \
+    } \
+    static int bus_register_##n(const char *name, u32 ver, void *fn) { \
+        return bus_register_for(&g_callers[n], 0, name, ver, fn); \
+    } \
+    static int bus_unregister_##n(const char *name) { \
+        return bus_unregister_for(&g_callers[n], 0, name); \
+    } \
+    static u32 bus_count_##n(void) { \
+        return bus_count_for(&g_callers[n], 0); \
+    } \
+    static const dkm_bus_service *bus_at_##n(u32 index) { \
+        return bus_at_for(&g_callers[n], 0, index); \
+    }
+BUS_CALLER_THUNK(0)  BUS_CALLER_THUNK(1)  BUS_CALLER_THUNK(2)  BUS_CALLER_THUNK(3)
+BUS_CALLER_THUNK(4)  BUS_CALLER_THUNK(5)  BUS_CALLER_THUNK(6)  BUS_CALLER_THUNK(7)
+BUS_CALLER_THUNK(8)  BUS_CALLER_THUNK(9)  BUS_CALLER_THUNK(10) BUS_CALLER_THUNK(11)
+BUS_CALLER_THUNK(12) BUS_CALLER_THUNK(13) BUS_CALLER_THUNK(14) BUS_CALLER_THUNK(15)
+BUS_CALLER_THUNK(16) BUS_CALLER_THUNK(17) BUS_CALLER_THUNK(18) BUS_CALLER_THUNK(19)
+BUS_CALLER_THUNK(20) BUS_CALLER_THUNK(21) BUS_CALLER_THUNK(22) BUS_CALLER_THUNK(23)
+BUS_CALLER_THUNK(24) BUS_CALLER_THUNK(25) BUS_CALLER_THUNK(26) BUS_CALLER_THUNK(27)
+BUS_CALLER_THUNK(28) BUS_CALLER_THUNK(29) BUS_CALLER_THUNK(30) BUS_CALLER_THUNK(31)
+BUS_CALLER_THUNK(32) BUS_CALLER_THUNK(33) BUS_CALLER_THUNK(34) BUS_CALLER_THUNK(35)
+BUS_CALLER_THUNK(36) BUS_CALLER_THUNK(37) BUS_CALLER_THUNK(38) BUS_CALLER_THUNK(39)
+BUS_CALLER_THUNK(40) BUS_CALLER_THUNK(41) BUS_CALLER_THUNK(42) BUS_CALLER_THUNK(43)
+BUS_CALLER_THUNK(44) BUS_CALLER_THUNK(45) BUS_CALLER_THUNK(46) BUS_CALLER_THUNK(47)
+#undef BUS_CALLER_THUNK
+
+typedef int (*bus_lookup_fn)(const char *, void **, u32 *);
+static const bus_lookup_fn g_lookup_thunks[DKM_BUS_MAX_CALLERS] = {
+    bus_lookup_0,bus_lookup_1,bus_lookup_2,bus_lookup_3,bus_lookup_4,bus_lookup_5,bus_lookup_6,bus_lookup_7,
+    bus_lookup_8,bus_lookup_9,bus_lookup_10,bus_lookup_11,bus_lookup_12,bus_lookup_13,bus_lookup_14,bus_lookup_15,
+    bus_lookup_16,bus_lookup_17,bus_lookup_18,bus_lookup_19,bus_lookup_20,bus_lookup_21,bus_lookup_22,bus_lookup_23,
+    bus_lookup_24,bus_lookup_25,bus_lookup_26,bus_lookup_27,bus_lookup_28,bus_lookup_29,bus_lookup_30,bus_lookup_31,
+    bus_lookup_32,bus_lookup_33,bus_lookup_34,bus_lookup_35,bus_lookup_36,bus_lookup_37,bus_lookup_38,bus_lookup_39,
+    bus_lookup_40,bus_lookup_41,bus_lookup_42,bus_lookup_43,bus_lookup_44,bus_lookup_45,bus_lookup_46,bus_lookup_47
+};
+typedef int (*bus_register_fn)(const char *, u32, void *);
+typedef int (*bus_unregister_fn)(const char *);
+#define BUS_REGISTER_THUNK(n) bus_register_##n,
+static const bus_register_fn g_register_thunks[DKM_BUS_MAX_CALLERS] = {
+    BUS_REGISTER_THUNK(0)  BUS_REGISTER_THUNK(1)  BUS_REGISTER_THUNK(2)  BUS_REGISTER_THUNK(3)
+    BUS_REGISTER_THUNK(4)  BUS_REGISTER_THUNK(5)  BUS_REGISTER_THUNK(6)  BUS_REGISTER_THUNK(7)
+    BUS_REGISTER_THUNK(8)  BUS_REGISTER_THUNK(9)  BUS_REGISTER_THUNK(10) BUS_REGISTER_THUNK(11)
+    BUS_REGISTER_THUNK(12) BUS_REGISTER_THUNK(13) BUS_REGISTER_THUNK(14) BUS_REGISTER_THUNK(15)
+    BUS_REGISTER_THUNK(16) BUS_REGISTER_THUNK(17) BUS_REGISTER_THUNK(18) BUS_REGISTER_THUNK(19)
+    BUS_REGISTER_THUNK(20) BUS_REGISTER_THUNK(21) BUS_REGISTER_THUNK(22) BUS_REGISTER_THUNK(23)
+    BUS_REGISTER_THUNK(24) BUS_REGISTER_THUNK(25) BUS_REGISTER_THUNK(26) BUS_REGISTER_THUNK(27)
+    BUS_REGISTER_THUNK(28) BUS_REGISTER_THUNK(29) BUS_REGISTER_THUNK(30) BUS_REGISTER_THUNK(31)
+    BUS_REGISTER_THUNK(32) BUS_REGISTER_THUNK(33) BUS_REGISTER_THUNK(34) BUS_REGISTER_THUNK(35)
+    BUS_REGISTER_THUNK(36) BUS_REGISTER_THUNK(37) BUS_REGISTER_THUNK(38) BUS_REGISTER_THUNK(39)
+    BUS_REGISTER_THUNK(40) BUS_REGISTER_THUNK(41) BUS_REGISTER_THUNK(42) BUS_REGISTER_THUNK(43)
+    BUS_REGISTER_THUNK(44) BUS_REGISTER_THUNK(45) BUS_REGISTER_THUNK(46) BUS_REGISTER_THUNK(47)
+};
+#undef BUS_REGISTER_THUNK
+#define BUS_UNREGISTER_THUNK(n) bus_unregister_##n,
+static const bus_unregister_fn g_unregister_thunks[DKM_BUS_MAX_CALLERS] = {
+    BUS_UNREGISTER_THUNK(0)  BUS_UNREGISTER_THUNK(1)  BUS_UNREGISTER_THUNK(2)  BUS_UNREGISTER_THUNK(3)
+    BUS_UNREGISTER_THUNK(4)  BUS_UNREGISTER_THUNK(5)  BUS_UNREGISTER_THUNK(6)  BUS_UNREGISTER_THUNK(7)
+    BUS_UNREGISTER_THUNK(8)  BUS_UNREGISTER_THUNK(9)  BUS_UNREGISTER_THUNK(10) BUS_UNREGISTER_THUNK(11)
+    BUS_UNREGISTER_THUNK(12) BUS_UNREGISTER_THUNK(13) BUS_UNREGISTER_THUNK(14) BUS_UNREGISTER_THUNK(15)
+    BUS_UNREGISTER_THUNK(16) BUS_UNREGISTER_THUNK(17) BUS_UNREGISTER_THUNK(18) BUS_UNREGISTER_THUNK(19)
+    BUS_UNREGISTER_THUNK(20) BUS_UNREGISTER_THUNK(21) BUS_UNREGISTER_THUNK(22) BUS_UNREGISTER_THUNK(23)
+    BUS_UNREGISTER_THUNK(24) BUS_UNREGISTER_THUNK(25) BUS_UNREGISTER_THUNK(26) BUS_UNREGISTER_THUNK(27)
+    BUS_UNREGISTER_THUNK(28) BUS_UNREGISTER_THUNK(29) BUS_UNREGISTER_THUNK(30) BUS_UNREGISTER_THUNK(31)
+    BUS_UNREGISTER_THUNK(32) BUS_UNREGISTER_THUNK(33) BUS_UNREGISTER_THUNK(34) BUS_UNREGISTER_THUNK(35)
+    BUS_UNREGISTER_THUNK(36) BUS_UNREGISTER_THUNK(37) BUS_UNREGISTER_THUNK(38) BUS_UNREGISTER_THUNK(39)
+    BUS_UNREGISTER_THUNK(40) BUS_UNREGISTER_THUNK(41) BUS_UNREGISTER_THUNK(42) BUS_UNREGISTER_THUNK(43)
+    BUS_UNREGISTER_THUNK(44) BUS_UNREGISTER_THUNK(45) BUS_UNREGISTER_THUNK(46) BUS_UNREGISTER_THUNK(47)
+};
+#undef BUS_UNREGISTER_THUNK
+static const bus_lookup_fn g_probe_thunks[DKM_BUS_MAX_CALLERS] = {
+    bus_probe_0,bus_probe_1,bus_probe_2,bus_probe_3,bus_probe_4,bus_probe_5,bus_probe_6,bus_probe_7,
+    bus_probe_8,bus_probe_9,bus_probe_10,bus_probe_11,bus_probe_12,bus_probe_13,bus_probe_14,bus_probe_15,
+    bus_probe_16,bus_probe_17,bus_probe_18,bus_probe_19,bus_probe_20,bus_probe_21,bus_probe_22,bus_probe_23,
+    bus_probe_24,bus_probe_25,bus_probe_26,bus_probe_27,bus_probe_28,bus_probe_29,bus_probe_30,bus_probe_31,
+    bus_probe_32,bus_probe_33,bus_probe_34,bus_probe_35,bus_probe_36,bus_probe_37,bus_probe_38,bus_probe_39,
+    bus_probe_40,bus_probe_41,bus_probe_42,bus_probe_43,bus_probe_44,bus_probe_45,bus_probe_46,bus_probe_47
+};
+typedef u32 (*bus_count_fn)(void);
+typedef const dkm_bus_service *(*bus_at_fn)(u32 index);
+#define BUS_COUNT_THUNK(n) bus_count_##n,
+static const bus_count_fn g_count_thunks[DKM_BUS_MAX_CALLERS] = {
+    BUS_COUNT_THUNK(0)  BUS_COUNT_THUNK(1)  BUS_COUNT_THUNK(2)  BUS_COUNT_THUNK(3)
+    BUS_COUNT_THUNK(4)  BUS_COUNT_THUNK(5)  BUS_COUNT_THUNK(6)  BUS_COUNT_THUNK(7)
+    BUS_COUNT_THUNK(8)  BUS_COUNT_THUNK(9)  BUS_COUNT_THUNK(10) BUS_COUNT_THUNK(11)
+    BUS_COUNT_THUNK(12) BUS_COUNT_THUNK(13) BUS_COUNT_THUNK(14) BUS_COUNT_THUNK(15)
+    BUS_COUNT_THUNK(16) BUS_COUNT_THUNK(17) BUS_COUNT_THUNK(18) BUS_COUNT_THUNK(19)
+    BUS_COUNT_THUNK(20) BUS_COUNT_THUNK(21) BUS_COUNT_THUNK(22) BUS_COUNT_THUNK(23)
+    BUS_COUNT_THUNK(24) BUS_COUNT_THUNK(25) BUS_COUNT_THUNK(26) BUS_COUNT_THUNK(27)
+    BUS_COUNT_THUNK(28) BUS_COUNT_THUNK(29) BUS_COUNT_THUNK(30) BUS_COUNT_THUNK(31)
+    BUS_COUNT_THUNK(32) BUS_COUNT_THUNK(33) BUS_COUNT_THUNK(34) BUS_COUNT_THUNK(35)
+    BUS_COUNT_THUNK(36) BUS_COUNT_THUNK(37) BUS_COUNT_THUNK(38) BUS_COUNT_THUNK(39)
+    BUS_COUNT_THUNK(40) BUS_COUNT_THUNK(41) BUS_COUNT_THUNK(42) BUS_COUNT_THUNK(43)
+    BUS_COUNT_THUNK(44) BUS_COUNT_THUNK(45) BUS_COUNT_THUNK(46) BUS_COUNT_THUNK(47)
+};
+#undef BUS_COUNT_THUNK
+#define BUS_AT_THUNK(n) bus_at_##n,
+static const bus_at_fn g_at_thunks[DKM_BUS_MAX_CALLERS] = {
+    BUS_AT_THUNK(0)  BUS_AT_THUNK(1)  BUS_AT_THUNK(2)  BUS_AT_THUNK(3)
+    BUS_AT_THUNK(4)  BUS_AT_THUNK(5)  BUS_AT_THUNK(6)  BUS_AT_THUNK(7)
+    BUS_AT_THUNK(8)  BUS_AT_THUNK(9)  BUS_AT_THUNK(10) BUS_AT_THUNK(11)
+    BUS_AT_THUNK(12) BUS_AT_THUNK(13) BUS_AT_THUNK(14) BUS_AT_THUNK(15)
+    BUS_AT_THUNK(16) BUS_AT_THUNK(17) BUS_AT_THUNK(18) BUS_AT_THUNK(19)
+    BUS_AT_THUNK(20) BUS_AT_THUNK(21) BUS_AT_THUNK(22) BUS_AT_THUNK(23)
+    BUS_AT_THUNK(24) BUS_AT_THUNK(25) BUS_AT_THUNK(26) BUS_AT_THUNK(27)
+    BUS_AT_THUNK(28) BUS_AT_THUNK(29) BUS_AT_THUNK(30) BUS_AT_THUNK(31)
+    BUS_AT_THUNK(32) BUS_AT_THUNK(33) BUS_AT_THUNK(34) BUS_AT_THUNK(35)
+    BUS_AT_THUNK(36) BUS_AT_THUNK(37) BUS_AT_THUNK(38) BUS_AT_THUNK(39)
+    BUS_AT_THUNK(40) BUS_AT_THUNK(41) BUS_AT_THUNK(42) BUS_AT_THUNK(43)
+    BUS_AT_THUNK(44) BUS_AT_THUNK(45) BUS_AT_THUNK(46) BUS_AT_THUNK(47)
+};
+#undef BUS_AT_THUNK
+
+static u32 bus_count_kernel(void) {
+    return bus_count_for(0, 1);
+}
+
+static const dkm_bus_service *bus_at_kernel(u32 index) {
+    return bus_at_for(0, 1, index);
+}
+
+static u32 bus_count_unknown(void) {
+    return 0;
+}
+
+static const dkm_bus_service *bus_at_unknown(u32 index) {
+    (void)index;
+    return 0;
+}
+
+static int bus_lookup_kernel(const char *name, void **fn, u32 *ver) {
+    return bus_lookup_for(0, 1, name, fn, ver);
+}
+
+static int bus_probe_kernel(const char *name, void **fn, u32 *ver) {
+    return bus_probe_for(0, 1, name, fn, ver);
+}
+
+static int bus_register_kernel(const char *name, u32 version, void *fn) {
+    return bus_register_for(0, 1, name, version, fn);
+}
+
+static int bus_unregister_kernel(const char *name) {
+    return bus_unregister_for(0, 1, name);
+}
+
+static int bus_register_unknown(const char *name, u32 version, void *fn) {
+    (void)name; (void)version; (void)fn;
+    return bus_register_for(0, 0, name, version, fn);
+}
+
+static int bus_unregister_unknown(const char *name) {
+    return bus_unregister_for(0, 0, name);
 }
 
 static const dkm_bus_api g_bus_api = {
     .magic = DKM_BUS_MAGIC,
     .version = DKM_BUS_VERSION,
-    .register_service = bus_register_impl,
-    .unregister_service = bus_unregister_impl,
-    .lookup = bus_lookup_impl,
-    .probe = bus_probe_impl,
-    .count = bus_count_impl,
-    .at = bus_at_impl,
+    .register_service = bus_register_kernel,
+    .unregister_service = bus_unregister_kernel,
+    .lookup = bus_lookup_kernel,
+    .probe = bus_probe_kernel,
+    .count = bus_count_kernel,
+    .at = bus_at_kernel,
 };
 
 const dkm_bus_api *dkm_bus_get_api(void) {
     return &g_bus_api;
 }
 
+static void bus_init_unknown_api(void) {
+    g_unknown_api.magic = DKM_BUS_MAGIC;
+    g_unknown_api.version = DKM_BUS_VERSION;
+    g_unknown_api.register_service = bus_register_unknown;
+    g_unknown_api.unregister_service = bus_unregister_unknown;
+    g_unknown_api.lookup = bus_lookup_impl;
+    g_unknown_api.probe = bus_probe_impl;
+    g_unknown_api.count = bus_count_unknown;
+    g_unknown_api.at = bus_at_unknown;
+}
+
+void dkm_bus_set_policy_mode(u32 mode) {
+    if (mode == DKM_BUS_POLICY_AUDIT || mode == DKM_BUS_POLICY_ENFORCE)
+        g_policy_mode = mode;
+}
+
+int dkm_bus_register_caller(const char *name, const void *image, u64 image_size,
+                           const char *const *rules, u32 rule_count, int trusted) {
+    if (!name || !name[0] || g_caller_count >= DKM_BUS_MAX_CALLERS) return -1;
+    /* 重名镜像不得复用首个 caller 的 trusted/rules/私有 API。 */
+    if (bus_caller_by_name(name)) return -2;
+    u32 idx = g_caller_count++;
+    bus_caller *c = &g_callers[idx];
+    for (u32 i = 0; i + 1 < sizeof(c->name) && name[i]; i++) c->name[i] = name[i];
+    c->image_start = (u64)image;
+    c->image_end = (u64)image + image_size;
+    c->trusted = trusted ? 1u : 0u;
+    c->desc = 0;
+    c->rule_count = 0;
+    for (u32 i = 0; i < rule_count && i < DKM_BUS_MAX_RULES && rules && rules[i]; i++) {
+        u32 j = 0;
+        while (j + 1 < DKM_BUS_RULE_LEN && rules[i][j]) {
+            c->rules[i][j] = rules[i][j];
+            j++;
+        }
+        c->rules[i][j] = 0;
+        c->rule_count++;
+    }
+
+    c->api.magic = DKM_BUS_MAGIC;
+    c->api.version = DKM_BUS_VERSION;
+    c->api.register_service = g_register_thunks[idx];
+    c->api.unregister_service = g_unregister_thunks[idx];
+    c->api.lookup = g_lookup_thunks[idx];
+    c->api.probe = g_probe_thunks[idx];
+    c->api.count = g_count_thunks[idx];
+    c->api.at = g_at_thunks[idx];
+    return (int)idx;
+}
+
+const dkm_bus_api *dkm_bus_api_for_caller(const char *name) {
+    bus_caller *c = bus_caller_by_name(name);
+    /* 未登记调用者绝不能拿到无身份的内核全局视图；其所有 lookup/probe
+     * 都走 unknown 拒绝路径（审计模式仍可观察）。 */
+    return c ? &c->api : &g_unknown_api;
+}
+
+const dkm_kernel_api *dkm_kernel_api_for_caller(const char *name, const dkm_kernel_api *base) {
+    bus_caller *c = bus_caller_by_name(name);
+    if (!base) return base;
+    if (!c) {
+        g_unknown_kernel_api = *base;
+        g_unknown_kernel_api.bus = &g_unknown_api;
+        return &g_unknown_kernel_api;
+    }
+    c->kernel_api = *base;
+    c->kernel_api.bus = &c->api;
+    return &c->kernel_api;
+}
+
 void dkm_bus_set_current_provider(struct dkm_driver_handle *h) {
     g_current_provider = h;
+    if (h && h->desc) {
+        bus_caller *c = bus_caller_by_name(h->desc->name);
+        if (c) c->desc = h->desc;
+    }
 }
 
 int dkm_bus_prefix_registered(const char *prefix) {
@@ -287,7 +826,7 @@ static const char *bus_kern_config_get(const char *section, const char *key) {
 }
 
 static int bus_seed(const char *name, void *fn) {
-    return bus_register_impl(name, 1u, fn);
+    return bus_register_kernel(name, 1u, fn);
 }
 
 void dkm_bus_init(void) {
@@ -297,6 +836,7 @@ void dkm_bus_init(void) {
 
     g_service_count = 0;
     g_current_provider = 0;
+    bus_init_unknown_api();
 
     /* log（kapi 4 条迁移） */
     bus_seed("kern.log.info",  (void *)log_info);

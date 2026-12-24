@@ -50,6 +50,44 @@ static u64 adjust_control(u64 value, u32 msr) {
     return value;
 }
 
+#define WIN_MSR_SWITCH_COUNT 6u
+static const u32 g_win_switch_msrs[WIN_MSR_SWITCH_COUNT] = {
+    0xC0000081u, /* STAR */
+    0xC0000082u, /* LSTAR */
+    0xC0000083u, /* CSTAR */
+    0xC0000084u, /* SFMASK */
+    0xC0000102u, /* KERNEL_GS_BASE */
+    0xC0000103u  /* TSC_AUX */
+};
+
+struct vmx_msr_entry {
+    u32 index;
+    u32 reserved;
+    u64 value;
+} __attribute__((packed));
+
+/* SYSCALL/SYSENTER MSRs are not in the VMCS.  vmexit.c keeps their guest
+ * values in the active vCPU's software array; no host WRMSR is allowed. */
+static void setup_windows_msr_switch(void) {
+    struct vm_vcpu *vcpu = vm_vcpu_active();
+    if (!vcpu) {
+        panic_full("WIN-E42 MSR SWITCH WITHOUT VCPU",
+                   "cannot initialize guest syscall MSRs without an active vCPU", 0);
+        return;
+    }
+    struct vmx_msr_entry *g = (struct vmx_msr_entry *)vcpu->guest_msr_area;
+    struct vmx_msr_entry *h = (struct vmx_msr_entry *)vcpu->host_msr_area;
+    for (u32 i = 0; i < WIN_MSR_SWITCH_COUNT; i++) {
+        g[i].index = g_win_switch_msrs[i];
+        g[i].reserved = 0;
+        g[i].value = 0;
+        h[i].index = g_win_switch_msrs[i];
+        h[i].reserved = 0;
+        h[i].value = read_msr_local(g_win_switch_msrs[i]);
+    }
+    vcpu->msr_guest_live = 0;
+}
+
 static void setup_host_state(void) {
     vmx_vmcs_write(VMCS_HOST_CR0, read_cr0_local() | CR0_PE | CR0_NE | CR0_PG);
     vmx_vmcs_write(VMCS_HOST_CR3, read_cr3_local());
@@ -73,7 +111,7 @@ static void setup_host_state(void) {
         u64 *desc = (u64 *)(gdtr.base + (tr & 0xFFF8));
         u64 lo = desc[0], hi = desc[1];
         u64 base = (lo >> 16) & 0xFFFFFF;
-        base |= ((lo >> 32) & 0xFF) << 24;
+        base |= ((lo >> 56) & 0xFF) << 24;
         base |= (hi & 0xFFFFFFFF) << 32;
         vmx_vmcs_write(VMCS_HOST_TR_SELECTOR, tr);
         vmx_vmcs_write(VMCS_HOST_TR_BASE, base);
@@ -197,6 +235,7 @@ int windows_vcpu_start_ap(u8 startup_vector) {
     ap->terminated = 0;
     ap->state = VM_VCPU_RUNNABLE;
     ap->launch_pending = 1;
+    windows_platform_msr_vmentry();
     /* INIT clears GPRs. Leftover long-mode registers make the 16-bit
      * prologue load SS with the previous 64-bit CS. */
     u64 *regs = (u64 *)&ap->regs;
@@ -282,15 +321,34 @@ void windows_vcpu_reset_ap(void) {
     g_windows_ap_same_hlt = 0;
 }
 
+static u64 g_win_yield_calls, g_win_yield_offline, g_win_yield_lowrip;
+static u64 g_win_sched_refused, g_win_sched_switched;
+
+void windows_vcpu_sched_stats(u64 *calls, u64 *offline, u64 *lowrip,
+                              u64 *refused, u64 *switched) {
+    if (calls) *calls = g_win_yield_calls;
+    if (offline) *offline = g_win_yield_offline;
+    if (lowrip) *lowrip = g_win_yield_lowrip;
+    if (refused) *refused = g_win_sched_refused;
+    if (switched) *switched = g_win_sched_switched;
+}
+
 int windows_vcpu_yield(void) {
-    if (!g_windows_ap_online) return 0;
+    g_win_yield_calls++;
+    if (!g_windows_ap_online) {
+        g_win_yield_offline++;
+        return 0;
+    }
     struct vm_vcpu *current = vm_vcpu_active();
     /* Stay on the AP while it is still inside the low startup page.
      * Once it is in the high image, a pause loop may be waiting for the
      * BSP, so the preemption timer has to share the two vCPUs. */
     if (current && current->id == 1 && !g_windows_ap_hlt_seen) {
         u64 rip = vmx_vmcs_read(VMCS_GUEST_RIP);
-        if (rip < 0x100000) return 0;
+        if (rip < 0x100000) {
+            g_win_yield_lowrip++;
+            return 0;
+        }
     }
     return windows_vcpu_schedule_next();
 }
@@ -317,8 +375,15 @@ int windows_vcpu_on_resume(int from_hlt) {
              * HALTED afterwards so a cli;hlt AP stays out of the
              * rotation until the next INIT/SIPI. */
             int switched = windows_vcpu_schedule_next();
-            if (!(rflags & 0x200))
+            if (!(rflags & 0x200)) {
                 current->state = VM_VCPU_HALTED;
+                static u32 halted_logs;
+                if (halted_logs < 20) {
+                    halted_logs++;
+                    log_hex64("[WINSCH] mark halted rip=", rip);
+                    log_hex64("[WINSCH] mark halted same=", g_windows_ap_same_hlt);
+                }
+            }
             return switched;
         }
         return 0;
@@ -346,7 +411,19 @@ int windows_vcpu_schedule_next(void) {
     u32 next_id = current->id == 0 ? 1 : 0;
     struct vm_vcpu *next = vm_machine_vcpu(machine, next_id);
     if (!next || (next->state != VM_VCPU_RUNNABLE &&
-                  next->state != VM_VCPU_RUNNING)) return 0;
+                  next->state != VM_VCPU_RUNNING &&
+                  next->state != VM_VCPU_HALTED)) {
+        static u32 refused_logs;
+        if (refused_logs < 20) {
+            refused_logs++;
+            log_hex64("[WINSCH] refused current=", current->id);
+            log_hex64("[WINSCH] next=", next_id);
+            log_hex64("[WINSCH] next state=", next ? next->state : 0xFF);
+            log_hex64("[WINSCH] online=", g_windows_ap_online);
+        }
+        g_win_sched_refused++;
+        return 0;
+    }
     current->state = VM_VCPU_RUNNABLE;
     if (vmm_machine_activate(machine, next_id) != 0) {
         panic_full("WIN-E33 VCPU SWITCH FAILED",
@@ -354,7 +431,79 @@ int windows_vcpu_schedule_next(void) {
         return -2;
     }
     next->state = VM_VCPU_RUNNING;
+    g_win_sched_switched++;
+    vmx_vmcs_write(VMCS_GUEST_PREEMPTION_TIMER, vmx_preemption_quantum());
+    {
+        static u32 switch_logs;
+        if (switch_logs < 40) {
+            switch_logs++;
+            log_hex64("[WIN] vcpu switch to=", next_id);
+            log_hex64("[WIN] vcpu switch exit=", next->exit_count);
+            log_hex64("[WIN] vcpu switch parked=", g_windows_ap_parked);
+        }
+    }
     return 1;
+}
+
+/* guest 复位（0xCF9 / port 0x92）：Windows OOBE 完成后会主动重启。
+ * 真机上这是芯片组/CPU 复位：DRAM、磁盘、pflash(NVRAM) 全部保留。
+ * 这里把 BSP 的 VMCS 重编程回复位向量（CS.base=0xFFFF0000, RIP=0xFFF0），
+ * 复位 LAPIC/IOAPIC/HPET/PIC 软件状态，然后把 AP 打回 RESET 等下一次
+ * INIT-SIPI-SIPI。调用方以 out_resume=1 继续 VMRESUME。
+ *
+ * 注意：当前 VMCS 在 VM-exit 上下文中是 current 且已 launched，
+ * 对 current VMCS 做 VMCLEAR 会把它变成 unlaunched，随后 VMRESUME
+ * 会失败。所以这里只写字段，绝不 VMCLEAR。 */
+int windows_guest_reset_cpu(void) {
+    struct vm_machine *machine = vm_machine_find_profile(VM_PROFILE_WINDOWS);
+    if (!machine || machine->vcpu_count < WINDOWS_VCPU_COUNT) return -1;
+    struct vm_vcpu *bsp = vm_machine_vcpu(machine, 0);
+    if (!bsp || !bsp->vmcs_phys) return -2;
+    /* 复位请求通常来自 BSP；若来自 AP，先把 BSP VMCS 挂回本 CPU。
+     * 对已经 current 的 BSP VMCS 再 VMPTRLD 一次是无副作用的。 */
+    if (vmm_machine_activate(machine, 0) != 0) return -3;
+    struct vm_vcpu *vcpu = vm_vcpu_active();
+    if (!vcpu || vcpu->id != 0) return -4;
+
+    setup_real_mode_state(0xF000, 0xFFFF0000, 0xFFF0);
+    setup_host_state();
+    if (setup_controls(vmm_get_eptp(), vcpu->vpid) != 0) return -5;
+    vmx_vmcs_write(VMCS_GUEST_PREEMPTION_TIMER, vmx_preemption_quantum());
+
+    /* 复位后 GPR 内容未定义；清零以匹配冷启动。否则重启前的长模式
+     * 寄存器（尤其是 SS/段选择子）会带进 OVMF 的 16 位序言。 */
+    u64 *regs = (u64 *)&vcpu->regs;
+    for (u32 i = 0; i < sizeof(vcpu->regs) / sizeof(u64); i++) regs[i] = 0;
+
+    bsp->state = VM_VCPU_RUNNING;
+    bsp->terminated = 0;
+    bsp->launch_pending = 0;
+    bsp->exit_count = 0;
+    /* AP 回 RESET：VMCS 仍是 launched，但下一次 SIPI 会 VMCLEAR+重写。 */
+    struct vm_vcpu *ap = vm_machine_vcpu(machine, 1);
+    if (ap) {
+        ap->state = VM_VCPU_RESET;
+        ap->launch_pending = 0;
+        ap->exit_count = 0;
+        ap->terminated = 0;
+        ap->msr_guest_live = 0;
+    }
+    g_windows_ap_online = 0;
+    g_windows_ap_parked = 0;
+    g_windows_ap_hlt_seen = 0;
+    g_windows_ap_hlt_rip = 0;
+    g_windows_ap_same_hlt = 0;
+
+    windows_platform_reset_core_state();
+    vmx_guest_irq_reset();
+    windows_platform_msr_vmentry();
+    vm_machine_set_active_state(VM_MACHINE_RUNNING);
+
+    log_info("[WIN] guest reset request accepted");
+    log_hex64("[WIN] guest reset rip=", vmx_vmcs_read(VMCS_GUEST_RIP));
+    log_hex64("[WIN] guest reset cs base=", vmx_vmcs_read(VMCS_GUEST_CS_BASE));
+    log_hex64("[WIN] guest reset cr0=", vmx_vmcs_read(VMCS_GUEST_CR0));
+    return 0;
 }
 
 static int setup_controls(u64 eptp, u16 vpid) {
@@ -362,16 +511,26 @@ static int setup_controls(u64 eptp, u16 vpid) {
     if (vmx_preemption_timer_supported()) pin |= PIN_VMX_PREEMPTION_TIMER;
     pin = adjust_control(pin, IA32_VMX_TRUE_PINBASED_CTLS);
 
+    /* Windows 每次 IRQL 变更都读写 CR8（HAL 自旋锁高频调用）。让硬件用
+     * TPR shadow 直接转发到 virtual-APIC 页，避免把 OOBE 拖成每锁一次
+     * VM-exit；CPU 不支持时才退回显式 CR8 拦截。 */
+    u64 cpu_fixed1 = (u32)(vmx_read_msr(IA32_VMX_TRUE_PROCBASED_CTLS) >> 32);
+    int tpr_shadow = !!(cpu_fixed1 & CPU_BASED_TPR_SHADOW);
     u64 cpu = CPU_BASED_HLT_EXITING |
               CPU_BASED_ACTIVATE_SECONDARY |
               CPU_BASED_USE_MSR_BITMAPS |
               CPU_BASED_UNCOND_IO_EXITING |
-              CPU_BASED_INVLPG_EXITING |
-              CPU_BASED_CR8_LOAD_EXITING |
-              CPU_BASED_CR8_STORE_EXITING;
+              CPU_BASED_INVLPG_EXITING;
+    if (tpr_shadow) {
+        cpu |= CPU_BASED_TPR_SHADOW;
+    } else {
+        cpu |= CPU_BASED_CR8_LOAD_EXITING |
+               CPU_BASED_CR8_STORE_EXITING;
+    }
     cpu = adjust_control(cpu, IA32_VMX_TRUE_PROCBASED_CTLS);
-    if (!(cpu & CPU_BASED_CR8_LOAD_EXITING) ||
-        !(cpu & CPU_BASED_CR8_STORE_EXITING)) {
+    if (!(cpu & CPU_BASED_TPR_SHADOW) &&
+        (!(cpu & CPU_BASED_CR8_LOAD_EXITING) ||
+         !(cpu & CPU_BASED_CR8_STORE_EXITING))) {
         panic_full("WIN-E38 CR8 EXITING UNAVAILABLE",
                    "Windows TPL uses CR8 and cannot share the host LAPIC", 0);
         return -1;
@@ -379,12 +538,20 @@ static int setup_controls(u64 eptp, u16 vpid) {
 
     u64 caps2 = vmx_read_msr(IA32_VMX_PROCBASED_CTLS2);
     u64 cpu2 = SEC_EXEC_ENABLE_EPT | SEC_EXEC_ENABLE_VPID |
-               SEC_EXEC_UNRESTRICTED_GUEST;
+               SEC_EXEC_UNRESTRICTED_GUEST | SEC_EXEC_ENABLE_RDTSCP |
+               SEC_EXEC_ENABLE_PAUSE_LOOP_EXIT;
     cpu2 &= (u32)(caps2 >> 32);
     if (!(cpu2 & SEC_EXEC_ENABLE_EPT) ||
         !(cpu2 & SEC_EXEC_UNRESTRICTED_GUEST)) {
         panic_full("WIN-E19 UNRESTRICTED GUEST UNAVAILABLE",
                    "OVMF reset mode requires EPT and unrestricted guest", 0);
+        return -1;
+    }
+    /* CPUID 透传把 RDTSCP 暴露给 Windows；VMCS 若未同时启用该位，
+     * guest 执行 rdtscp 会 #UD（实测 nt!KiGetTscAux → 0x1AA 蓝屏）。 */
+    if (!(cpu2 & SEC_EXEC_ENABLE_RDTSCP)) {
+        panic_full("WIN-E41 RDTSCP INTERCEPT UNAVAILABLE",
+                   "guest CPUID exposes RDTSCP but VMX cannot enable it", 0);
         return -1;
     }
 
@@ -405,18 +572,46 @@ static int setup_controls(u64 eptp, u16 vpid) {
         g_windows_msr_bitmap[i] = 0xFF;
     vmx_vmcs_write(VMCS_PIN_BASED_VM_EXEC_CONTROL, pin);
     vmx_vmcs_write(VMCS_CPU_BASED_VM_EXEC_CONTROL, cpu);
+    if (cpu & CPU_BASED_TPR_SHADOW) {
+        struct vm_vcpu *tvcpu = vm_vcpu_active();
+        u32 tid = tvcpu ? tvcpu->id : 0;
+        u64 vapic = windows_platform_vapic_page_phys(tid);
+        if (!vapic || (vapic & 0xFFF)) {
+            panic_full("WIN-E42 VAPIC PAGE INVALID",
+                       "virtual-APIC page is not a valid physical page", 0);
+            return -1;
+        }
+        windows_platform_tpr_shadow_init(tid);
+        vmx_vmcs_write(VMCS_VIRTUAL_APIC_PAGE_ADDR, vapic);
+        log_hex64("[WIN] tpr shadow vapic=", vapic);
+        log_hex64("[WIN] tpr shadow vcpu=", tid);
+    } else {
+        log_info("[WIN] TPR shadow unavailable; CR8 exits stay enabled");
+    }
     vmx_vmcs_write(VMCS_SECONDARY_VM_EXEC_CONTROL, cpu2);
+    if (cpu2 & SEC_EXEC_ENABLE_PAUSE_LOOP_EXIT) {
+        vmx_vmcs_write(VMCS_PLE_GAP, 64);
+        vmx_vmcs_write(VMCS_PLE_WINDOW, 4096);
+        log_info("[WIN] PAUSE-loop exiting enabled for dual-vcpu handoff");
+    }
     vmx_vmcs_write(VMCS_VM_EXIT_CONTROLS, exit_ctrl);
     vmx_vmcs_write(VMCS_VM_ENTRY_CONTROLS, entry_ctrl);
     vmx_vmcs_write(VMCS_MSR_BITMAP,
                    vmx_kernel_virt_to_phys(g_windows_msr_bitmap));
+    /* 本嵌套 KVM 环境下 MSR load/store 列表会让 OVMF 首次 entry 失败，
+     * 系统调用 MSR 改由 vmexit 按 vCPU 软件模拟。 */
+    vmx_vmcs_write(VMCS_VM_ENTRY_MSR_LOAD_COUNT, 0);
+    vmx_vmcs_write(VMCS_VM_EXIT_MSR_STORE_COUNT, 0);
+    vmx_vmcs_write(VMCS_VM_EXIT_MSR_LOAD_COUNT, 0);
+    setup_windows_msr_switch();
     vmx_vmcs_write(VMCS_EPT_POINTER, eptp);
     vmx_vmcs_write(VMCS_VPID, vpid);
+    vmx_vmcs_write(VMCS_TSC_OFFSET, 0);
     /* Faults OVMF turns into CpuSleep leave FinishedCount at 0, so the
      * BSP waits forever. Intercept the ones the AP startup can hit. */
     vmx_vmcs_write(VMCS_EXCEPTION_BITMAP,
-                   (1ULL << 6) | (1ULL << 7) | (1ULL << 10) | (1ULL << 11) |
-                   (1ULL << 12) | (1ULL << 13) | (1ULL << 14));
+                   (1ULL << 3) | (1ULL << 6) | (1ULL << 7) | (1ULL << 10) |
+                   (1ULL << 11) | (1ULL << 12) | (1ULL << 13) | (1ULL << 14));
     return 0;
 }
 
@@ -451,6 +646,7 @@ int windows_guest_launch(void) {
     g_windows_ap_same_hlt = 0;
     vmx_guest_irq_reset();
     vm_machine_set_active_state(VM_MACHINE_RUNNING);
+    windows_platform_msr_vmentry();
     log_info("[WIN] launching OVMF reset vector");
 
     int failed;

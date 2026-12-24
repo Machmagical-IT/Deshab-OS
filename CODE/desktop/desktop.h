@@ -24,6 +24,7 @@
  *   dock.c          Aqua Dock（弹簧放大、运行点、启动弹跳）
  *   launchpad.c     Aqua Launchpad（全屏网格 + 搜索，替代 M3 开始菜单）
  *   taskbar.c       顶栏弹出卡片（Wi-Fi / 控制中心 / 关机确认）+ logo 纹理
+ *   voxel3d.c       3D 我的世界风格房间桌面（P2）：定点 DDA 光线投射 + 程序化材质 + 展示框
  *
  * 依赖单向：main → shell → (pages/appreg/launcher/lxc) → wm/compositor → input。
  * 全局状态按"最 owning 模块定义、此处 extern"原则组织。
@@ -481,6 +482,7 @@ int  dt_kbd_poll(u8 *sc);          /* 1 = 取到一个扫描码 */
 void dt_kbd_inject(u8 sc);         /* dev 串口测试：插入一个 Set-1 扫描码 */
 void ps2_mouse_init(void);         /* 兼容名：仅做输入总线就绪检查 */
 int  ps2_mouse_poll(void);
+int  dt_mouse_delta(int *dx, int *dy, u32 *btns); /* 3D 转视角：原始相对位移 */
 char scan_to_ascii(u8 sc, int shift);
 u16  scancode_to_linux_keycode(u8 base, int e0);
 void cursor_save_bg(int mx, int my);
@@ -662,6 +664,14 @@ extern int g_lp_open;
 
 /* ---- compositor.c ---- */
 int  aqua_hover_key(void);                  /* 悬停目标变化 → 重绘 */
+
+/* ---- voxel3d.c：3D 我的世界风格房间桌面（P2） ---- */
+extern int g_voxel3d_cfg;                   /* FUCK [desktop] voxel3d= 开机默认进入 */
+extern int g_voxel3d_mode;                  /* 0=Aqua；1=3D 房间 */
+void voxel3d_init(void);
+void voxel3d_frame(void);
+void voxel3d_render(void);
+void voxel3d_enter(void);                   /* 从 Aqua 桌面切回 3D 房间 */
 
 
 /* ---- main.c ---- */
