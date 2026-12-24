@@ -1,18 +1,19 @@
-/* voxel3d.h — 3D 我的世界风格房间桌面（P2）
+/* voxel3d.h — 3D 我的世界风格房间桌面（P2 / MC 材质包统一版）
  *
  * 纯整数 16.16 定点软件体素光线投射，零浮点（编译带 -mno-sse/-msoft-float）。
- * 房间体素网格 + 程序化 16x16 方块材质包 + 墙面展示框（应用物品）。
- * 展示框配置持久化到 FAT32 根目录 VOXEL3D.CNF（8.3 名）。
+ * 房间体素网格 + MC 默认材质包（mcpack.c）+ 合并底栏（物品栏+任务栏）+ 墙角切换口。
+ * 展示框/底栏/手持配置持久化到 FAT32 根目录 VOXEL3D.CNF（8.3 名）。
  *
- * 交互：
- *   方向键 / WASD       前后左右走动（带碰撞）
- *   鼠标相对位移        转视角（yaw/pitch，捕获态）
- *   Ctrl+Alt+F1         释放/重新捕获鼠标
- *   F3                  3D 房间 ↔ 普通 Aqua 桌面
- *   左键（十字准星）     点击展示框里的应用 → launch_app
- *   数字键 1..8         选择手持应用（物品栏）
- *   E / X               在准星指向的墙面放置 / 移除展示框
- *   Q / R               释放鼠标时左右转视角
+ * 交互状态机：
+ *   FREE      （默认）：光标可见不转视角；可点底栏/墙角按钮/点击场景空白→CAPTURED
+ *   CAPTURED  （点击桌面后）：光标隐藏锁中心，移动鼠标转视角；Esc/Ctrl+Alt+F1→FREE
+ *   打开应用后自动释放鼠标（回 FREE）；3D 覆盖 2D，仅墙角按钮回 2D，2D 侧 F3/按钮回 3D
+ *
+ *   1-9          选手持应用（g_hotbar_sel / g_held_app）
+ *   双击底栏槽    打开应用
+ *   长按底栏槽    固定应用到任务栏常驻区
+ *   手持点击空槽  放置到物品栏
+ *   E / X        在准星指向的墙面放置 / 移除展示框（CAPTURED）
  */
 #ifndef DESHAB_VOXEL3D_H
 #define DESHAB_VOXEL3D_H
@@ -31,13 +32,13 @@
 #define VX_RH        144
 #define VX_PROJ      240            /* 焦距（像素），约 90° 水平 FOV */
 
-/* 材质/方块数量 */
-#define VX_TEX_COUNT 14
-#define VX_BLK_COUNT 12
+/* 方块数量（贴图来自 mcpack.h 的 MCP_* tile） */
+#define VX_BLK_COUNT 13
 #define VX_TEX_SIZE  16
 
 #define VX_MAX_FRAMES  32          /* 展示框上限 */
-#define VX_MAX_HOTBAR  8           /* 物品栏槽位 */
+#define VX_MAX_HOTBAR  9           /* 物品栏槽位（1-9 数字键） */
+#define VX_MAX_PINNED  8           /* 任务栏常驻区（长按固定） */
 #define VX_STEP_LIMIT  64          /* 单条射线最大体素步进 */
 
 /* 方块类型 */
@@ -54,6 +55,7 @@ enum {
     VX_CRAFTING,       /* 9 工作台（装饰） */
     VX_WOOL_RED,       /* 10 红羊毛（地毯） */
     VX_WOOL_BLUE,      /* 11 蓝羊毛（地毯） */
+    VX_SWITCH,         /* 12 墙角 2D/3D 切换按钮（B） */
 };
 
 /* 面朝向：0=+X 1=-X 2=+Y 3=-Y 4=+Z 5=-Z */
@@ -64,6 +66,10 @@ enum {
 #define VX_FACE_PZ 4
 #define VX_FACE_NZ 5
 
+/* 指针状态（g_voxel3d_captured 的取值） */
+#define VX_PTR_FREE      0
+#define VX_PTR_CAPTURED  1
+
 typedef struct {
     int bx, by, bz;    /* 展示框所在墙格 */
     int face;          /* 贴附的面 */
@@ -73,12 +79,13 @@ typedef struct {
 
 /* 全局状态 */
 extern int g_voxel3d_mode;         /* 0=Aqua 2D 桌面；1=3D 房间桌面 */
-extern int g_voxel3d_captured;     /* 1=鼠标锁定转视角；0=释放光标 */
-extern int g_voxel3d_popup;        /* 1=显示开机操作提示弹窗 */
+extern int g_voxel3d_captured;     /* VX_PTR_FREE / VX_PTR_CAPTURED */
+extern int g_voxel3d_popup;        /* 保留兼容：恒 0（沉浸模式无弹窗） */
 
 /* 函数 */
-void voxel3d_init(void);           /* 生成材质、建房、读展示框配置、初始相机 */
+void voxel3d_init(void);           /* 加载材质、建房、读配置、初始相机 */
 void voxel3d_frame(void);          /* 一帧：排空键鼠 + 推进移动 + 渲染 + flip */
 void voxel3d_render(void);         /* 渲染到 g_fb.fb（sprite buffer，不含 flip） */
+void voxel3d_enter(void);          /* 从 Aqua 2D 桌面切回 3D 房间 */
 
 #endif /* DESHAB_VOXEL3D_H */

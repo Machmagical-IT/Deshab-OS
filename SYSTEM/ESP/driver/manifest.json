@@ -242,6 +242,30 @@
           "required": false,
           "depends": [],
           "provides": ["mm.heap"]
+        },
+        {
+          "name": "gzip",
+          "path": "driver/misc/gzip.drv",
+          "class": "misc",
+          "required": false,
+          "depends": [],
+          "provides": ["decompress.gzip"]
+        },
+        {
+          "name": "fw",
+          "path": "driver/net/fw.drv",
+          "class": "net",
+          "required": false,
+          "depends": [],
+          "provides": ["net.fw"]
+        },
+        {
+          "name": "cron",
+          "path": "driver/misc/cron.drv",
+          "class": "misc",
+          "required": false,
+          "depends": [],
+          "provides": ["cron"]
         }
       ]
     },

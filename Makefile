@@ -79,7 +79,10 @@ DRV_SRCS := CODE/DKM/console_fb/console_fb.c:SYSTEM/ESP/driver/console/console_f
             CODE/DKM/hda/hda.c:SYSTEM/ESP/driver/hda/hda.drv \
             CODE/DKM/shell/shell.c:SYSTEM/ESP/driver/session/shell.drv \
             CODE/cmd/main.c:SYSTEM/ESP/driver/session/cmd.drv \
-            CODE/DKM/heap/heap.c:SYSTEM/ESP/driver/heap/heap.drv
+            CODE/DKM/heap/heap.c:SYSTEM/ESP/driver/heap/heap.drv \
+            CODE/DKM/gzip/gzip.c:SYSTEM/ESP/driver/misc/gzip.drv \
+            CODE/DKM/fw/fw.c:SYSTEM/ESP/driver/net/fw.drv \
+            CODE/DKM/cron/cron.c:SYSTEM/ESP/driver/misc/cron.drv
 
 # Multi-source drivers (ath9k/firstinit/desktop/zts) get explicit rules below.
 DRV_OUTS := $(foreach s,$(DRV_SRCS),$(ROOT)/$(word 2,$(subst :, ,$(s))))
@@ -185,7 +188,8 @@ DESKTOP_SRCS := CODE/desktop/appreg.c CODE/desktop/aqua_draw.c CODE/desktop/apps
                 CODE/desktop/main.c CODE/desktop/menubar.c CODE/desktop/motion.c \
                 CODE/desktop/pages.c CODE/desktop/shell.c \
                 CODE/desktop/taskbar.c CODE/desktop/textures.c CODE/desktop/wallpaper.c \
-                CODE/desktop/wallpaper_data.c CODE/desktop/wm.c CODE/desktop/zhfont.c
+                CODE/desktop/wallpaper_data.c CODE/desktop/wm.c CODE/desktop/zhfont.c \
+                CODE/desktop/voxel3d.c CODE/desktop/mcpack.c
 DESKTOP_OBJS := $(addprefix $(BTMP)/desktop_,$(notdir $(patsubst %.c,%.o,$(DESKTOP_SRCS))))
 $(DESKTOP_OBJS): $(BTMP)/desktop_%.o: $(ROOT)/CODE/desktop/%.c
 	@mkdir -p $(BTMP)

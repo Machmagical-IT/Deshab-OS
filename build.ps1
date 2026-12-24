@@ -1111,6 +1111,27 @@ if (Test-Path $GenTex) {
         }
     }
 }
+
+# Generate MC 材质包（MCPACK.BIN：53 张 16x16 tile，3D 房间桌面与 2D 外壳共用）
+$GenMCP   = Join-Path $Root 'CODE\desktop\gen_mcpack.py'
+$McpackOut = Join-Path $EspDir 'system\deshab64\desktop\textures\MCPACK.BIN'
+if ((Test-Path $GenMCP) -and (-not (Test-Path $McpackOut) -or
+        ((Get-Item $GenMCP).LastWriteTime -gt (Get-Item $McpackOut).LastWriteTime))) {
+    Write-Host '[build] Generating MC material pack (gen_mcpack.py)...'
+    $mcDone = $false
+    $Python = $null
+    foreach ($p in @('C:\Users\林濬哲\AppData\Local\Programs\Python\Python312\python.exe',
+                     'C:\msys64\mingw64\bin\python.exe', 'python', 'python3')) {
+        try { $cmd = Get-Command $p -ErrorAction Stop; $Python = $cmd.Source; break } catch {}
+    }
+    if ($Python) {
+        & $Python $GenMCP
+        if ($LASTEXITCODE -eq 0) { $mcDone = $true }
+    }
+    if (-not $mcDone) {
+        Write-Host '[build] WARNING: gen_mcpack.py failed (3D/2D fallback to procedural textures)'
+    }
+}
 # Generate CJK bitmap font packs (.dbf) for the desktop / login / FirstInit.
 # CODE/font/mkfont.py renders a TTF (GB2312 + ASCII by default) into the packed
 # .dbf format read by CODE/font/dbf.h. Same class of artifact as the textures
@@ -1331,6 +1352,11 @@ Build-DkmDriver (Join-Path $Root 'CODE\DKM\apic\apic.c') (Join-Path $EspDir 'dri
 Write-Host '[build] Building DKM heap driver...'
 Build-DkmDriver (Join-Path $Root 'CODE\DKM\heap\heap.c') (Join-Path $EspDir 'driver\heap\heap.drv')
 
+# OmerataOS 代码精华融合（原生 64 位 DKM 重写，零 libc；详见 docs/RE/OmerataOS代码精华融合.md）
+Build-DkmDriver (Join-Path $Root 'CODE\DKM\gzip\gzip.c') (Join-Path $EspDir 'driver\misc\gzip.drv')
+Build-DkmDriver (Join-Path $Root 'CODE\DKM\fw\fw.c')     (Join-Path $EspDir 'driver\net\fw.drv')
+Build-DkmDriver (Join-Path $Root 'CODE\DKM\cron\cron.c') (Join-Path $EspDir 'driver\misc\cron.drv')
+
 Write-Host '[build] Building DKM storage drivers...'
 Build-DkmDriver (Join-Path $Root 'CODE\DKM\ahci\ahci.c') (Join-Path $EspDir 'driver\block\ahci.drv')
 Build-DkmDriver (Join-Path $Root 'CODE\DKM\nvme\nvme.c') (Join-Path $EspDir 'driver\block\nvme.drv')
@@ -1407,7 +1433,8 @@ Build-DkmDriverMulti @(
     (Join-Path $Root 'CODE\desktop\wallpaper_data.c'),
     (Join-Path $Root 'CODE\desktop\wm.c'),
     (Join-Path $Root 'CODE\desktop\zhfont.c'),
-    (Join-Path $Root 'CODE\desktop\voxel3d.c')
+    (Join-Path $Root 'CODE\desktop\voxel3d.c'),
+    (Join-Path $Root 'CODE\desktop\mcpack.c')
 ) (Join-Path $EspDir 'driver\session\desktop.drv')
 
 # P4f: cmd（PE/EXE 兼容层前端）单源，用 Multi 版以获得 UTSM include 路径

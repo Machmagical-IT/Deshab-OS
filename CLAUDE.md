@@ -316,6 +316,12 @@ DKM/DSM 驱动加载系统已完工：内置 `console_early` + manifest.json 解
 - **hda** (stage3): Intel HDA 控制器 + codec AFG/DAC/引脚选择 + BDL 同步回放；注册 `srv.audio.play/stop/info`（消费契约 `CODE/DKM/dkm_audio.h`），FUCK `[drivers] hda` + `hda_selftest`。母本 `SYSTEMCOPY/OpenXJ380/driver/hda`（Apache-2.0）。只做回放，无录音/混音器
 - **xhci** (stage1): USB Mass Storage（BOT+SCSI）block provider；新增 **USB HID boot 键盘**——Root Hub 直连，8 字节报告差分翻译成 Set-1 扫描码，经 `srv.input.kbd.push` 注入 ps2kbd ring，`srv.input.usb.pump` 由 ps2kbd 每次 poll 前驱动（无需调度任务）。外部 hub 未支持
 
+OmerataOS 代码精华融合（原生 64 位重写，非整树 vendor、无镜像；见 `docs/RE/OmerataOS代码精华融合.md`）：
+- **gzip** (stage3): RFC1951/1952 gunzip + CRC32/ISIZE，Huffman 表驻留 BSS 零分配，注册 `srv.decompress.gunzip/selftest`
+- **heap** (stage3, v0.2.0): 原地增强 32B 头 + 16B 尾金丝雀 + 0xDD 投毒 + 段表归属校验 + 双释放/越界/非法释放审计；保留 `srv.mm.*` v1 ABI，新增 `srv.mm.heap_check/stats/audit`
+- **fw** (stage3): 16 槽首条匹配包过滤策略器，注册 `srv.net.fw.*`（纯策略求值，未挂接 netman 收发路径）
+- **cron** (stage3): 五段式位掩码解析 + 到期谓词，注册 `srv.cron.*`（未接定时器/命令执行）
+
 当前内核平台能力：IDT 0–255 stub 全覆盖、异常处理、PIC remap 到 `0x20–0x2f`、IRQ handler 注册与 EOI、UTSM 侧 LAPIC EOI 钩子（`idt_register_apic_eoi`，IRQ 分发末尾调用，spurious 0xFF 特判跳过）、IOAPIC→LAPIC 路由接管（B7，legacy IRQ1/12/11 可持续投递）、Limine RSDP/framebuffer/module/HHDM request。
 
 kernel_api 已暴露能力：log, rsdp_address, fb_address/width/height/pitch/bpp, boot_modules_response, irq_register, hhdm_offset, dma.alloc_pages, block provider registry, mmio/mm_map_mmio/mm_unmap_mmio, register_apic_eoi（尾部追加，ABI 兼容）。

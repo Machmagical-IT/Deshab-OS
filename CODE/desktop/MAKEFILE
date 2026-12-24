@@ -11,7 +11,7 @@ C_SOURCES := main.c input.c wm.c compositor.c apps_builtin.c appreg.c \
              launcher.c lxc.c shell.c pages.c f32io.c ascii_font.c zhfont.c \
              wallpaper.c taskbar.c textures.c files.c \
              launchpad.c aqua_draw.c dock.c menubar.c glass.c guest_banner.c \
-             motion.c blit.c voxel3d.c
+             motion.c blit.c voxel3d.c mcpack.c
 OBJECTS := $(C_SOURCES:.c=.o)
 
 .PHONY: all clean

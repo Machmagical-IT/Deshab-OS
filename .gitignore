@@ -54,3 +54,7 @@ ISO/*.png
 __pycache__/
 ISO/__pycache__/
 CODE/login/nul
+
+# 第三方源码归档与本地交付产物（不入库）
+OTHEROS/OmerataOS-src-*.tar.gz
+outputs/

@@ -3,6 +3,7 @@
 #include "aqua_draw.h"
 #include "glass.h"
 #include "blit.h"
+#include "mcpack.h"
 
 #define ICON_MASTER 96
 #define ICON_MIP    48
@@ -237,8 +238,29 @@ void aqua_glass(du_context *ctx, int x, int y, int w, int h, int r,
     }
 }
 
+/* MC 材质包 GUI 面板：石质底纹 + 经典 2px 高光/阴影斜边（统一 2D 外壳视觉） */
+static void mcpack_panel_fill(du_context *ctx, int x, int y, int w, int h, int tile) {
+    if (!ctx || w <= 0 || h <= 0) return;
+    /* 底纹：16x16 tile 按 2 倍平铺，与 3D 最近邻像素风一致 */
+    mcpack_tile_fill(ctx, tile, x + 2, y + 2, w - 4, h - 4, 2);
+    /* 上/左亮边 */
+    du_fill_rect(ctx, x, y, w, 2, 0xFFFFFFFFu);
+    du_fill_rect(ctx, x, y, 2, h, 0xFFFFFFFFu);
+    /* 下/右暗边 */
+    du_fill_rect(ctx, x, y + h - 2, w, 2, 0xFF555555u);
+    du_fill_rect(ctx, x + w - 2, y, 2, h, 0xFF555555u);
+    /* 四角像素压边 */
+    du_fill_rect(ctx, x, y, 2, 2, 0xFFC6C6C6u);
+    du_fill_rect(ctx, x + w - 2, y + h - 2, 2, 2, 0xFF373737u);
+}
+
 void aqua_glass_hgrad(du_context *ctx, int x, int y, int w, int h, int r,
                       du_u32 tint0, du_u32 tint1, int tint_a, int see, int opacity) {
+    if (g_mcpack_loaded) {
+        /* 顶栏 / Dock 面板统一为 MC GUI 石质底 */
+        mcpack_panel_fill(ctx, x, y, w, h, MCP_UI_PANEL);
+        return;
+    }
     const du_u32 *gl;
     int gw = 0, gh = 0, row, col, tt, denom;
     if (!ctx || w <= 0 || h <= 0 || opacity <= 0) return;
@@ -275,6 +297,11 @@ void aqua_glass_hgrad(du_context *ctx, int x, int y, int w, int h, int r,
 }
 
 void aqua_panel(du_context *ctx, int x, int y, int w, int h, int r) {
+    if (g_mcpack_loaded) {
+        /* 菜单 / 卡片 / 提示面板统一为 MC GUI 石质按钮底 */
+        mcpack_panel_fill(ctx, x, y, w, h, MCP_UI_BUTTON);
+        return;
+    }
     aqua_shadow(ctx, x, y, w, h, r, 90, 8);
     aqua_glass(ctx, x, y, w, h, r, 0xFFF6F6F6u, 215, 120, 256);
     aqua_round_band(ctx, x, y, w, h, r, 0xFF000000u, 36);
@@ -437,6 +464,12 @@ void aqua_glyph(du_context *ctx, int id, int x, int y, int size, du_u32 color) {
 
 void aqua_app_icon(du_context *ctx, int app_id, int x, int y, int size,
                    int alpha) {
+    if (g_mcpack_loaded && ctx && size > 0 && alpha > 0) {
+        /* 全部应用图标统一为 MC 材质包物品图标（与 3D 底栏同源） */
+        int idx = (app_id < 0) ? ((-app_id) & 31) : (app_id & 31);
+        mcpack_blit(ctx, MCP_ITEM_0 + idx, x, y, size);
+        return;
+    }
     int slot = icon_slot(app_id);
     if (!ctx || slot < 0 || size <= 0 || alpha <= 0) return;
     if (!g_icon_ready[slot]) icon_render(slot, app_id);
