@@ -22,8 +22,8 @@ $(OUT): $(OBJECTS) linker.ld
 	@mkdir -p $(dir $@)
 	$(LD) $(LDFLAGS) -o $@ $(OBJECTS)
 
-%.o: %.c ../tools/fat32_io.h
+%.o: %.c ../tools/fat32_io.h desktop.h voxel3d.h mcpack.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:
-	powershell -NoProfile -Command "Get-ChildItem -Path . -Recurse -Filter *.o | Remove-Item -Force; if (Test-Path '$(OUT)') { Remove-Item '$(OUT)' -Force }"
+	rm -f $(OBJECTS) $(OUT)

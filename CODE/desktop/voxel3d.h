@@ -1,19 +1,15 @@
-/* voxel3d.h — 3D 我的世界风格房间桌面（P2 / MC 材质包统一版）
+/* voxel3d.h — 3D 我的世界风格房间桌面（官方 MC 1.20.1 原版 HUD）
  *
  * 纯整数 16.16 定点软件体素光线投射，零浮点（编译带 -mno-sse/-msoft-float）。
- * 房间体素网格 + MC 默认材质包（mcpack.c）+ 合并底栏（物品栏+任务栏）+ 墙角切换口。
- * 展示框/底栏/手持配置持久化到 FAT32 根目录 VOXEL3D.CNF（8.3 名）。
+ * 房间体素与 HUD 贴图均来自经 SHA-1 校验的官方 client.jar（mcpack.c）。
+ * HUD 只画原版元素（快捷栏 182x22、选中框 24x24、准星 15x15）+ 唯一允许的一条顶部新增栏。
+ * 2D Aqua 桌面完全独立（原版 Dock/顶栏不受影响）。
  *
- * 交互状态机：
- *   FREE      （默认）：光标可见不转视角；可点底栏/墙角按钮/点击场景空白→CAPTURED
- *   CAPTURED  （点击桌面后）：光标隐藏锁中心，移动鼠标转视角；Esc/Ctrl+Alt+F1→FREE
- *   打开应用后自动释放鼠标（回 FREE）；3D 覆盖 2D，仅墙角按钮回 2D，2D 侧 F3/按钮回 3D
- *
- *   1-9          选手持应用（g_hotbar_sel / g_held_app）
- *   双击底栏槽    打开应用
- *   长按底栏槽    固定应用到任务栏常驻区
- *   手持点击空槽  放置到物品栏
- *   E / X        在准星指向的墙面放置 / 移除展示框（CAPTURED）
+ * 交互：
+ *   FREE      默认自由光标；点 3D 场景空白 → CAPTURED；双击快捷栏槽 → 打开应用；
+ *             右键快捷栏槽 → 原版按钮右键菜单（重命名 / 更换绑定 / 取消）
+ *   CAPTURED  光标隐藏锁中心，移动转视角，左键点墙面展示框启动；Esc/Ctrl+Alt+F1 → FREE
+ *   F3        3D → 2D（全屏重绘无残帧），2D 侧 F3 → 3D
  */
 #ifndef DESHAB_VOXEL3D_H
 #define DESHAB_VOXEL3D_H
@@ -32,33 +28,30 @@
 #define VX_RH        144
 #define VX_PROJ      240            /* 焦距（像素），约 90° 水平 FOV */
 
-/* 方块数量（贴图来自 mcpack.h 的 MCP_* tile） */
 #define VX_BLK_COUNT 13
 #define VX_TEX_SIZE  16
 
 #define VX_MAX_FRAMES  32          /* 展示框上限 */
 #define VX_MAX_HOTBAR  9           /* 物品栏槽位（1-9 数字键） */
-#define VX_MAX_PINNED  8           /* 任务栏常驻区（长按固定） */
+#define VX_MAX_PINNED  8           /* 仅保留旧配置文件第二行兼容读取，不再绘制常驻区 */
 #define VX_STEP_LIMIT  64          /* 单条射线最大体素步进 */
 
-/* 方块类型 */
 enum {
     VX_AIR = 0,
-    VX_OAK_PLANK,      /* 1 橡木木板（墙/地板） */
-    VX_COBBLE,         /* 2 圆石（地基/柱） */
-    VX_GRASS,          /* 3 草方块（窗外地面） */
-    VX_DIRT,           /* 4 泥土 */
-    VX_OAK_LOG,        /* 5 橡木原木（角柱） */
-    VX_STONE_BRICK,    /* 6 石砖（天花板/壁炉） */
-    VX_GLASS,          /* 7 玻璃（窗） */
-    VX_BOOKSHELF,      /* 8 书架（装饰） */
-    VX_CRAFTING,       /* 9 工作台（装饰） */
-    VX_WOOL_RED,       /* 10 红羊毛（地毯） */
-    VX_WOOL_BLUE,      /* 11 蓝羊毛（地毯） */
-    VX_SWITCH,         /* 12 墙角 2D/3D 切换按钮（B） */
+    VX_OAK_PLANK,      /* 1 */
+    VX_COBBLE,         /* 2 */
+    VX_GRASS,          /* 3 */
+    VX_DIRT,           /* 4 */
+    VX_OAK_LOG,        /* 5 */
+    VX_STONE_BRICK,    /* 6 */
+    VX_GLASS,          /* 7 */
+    VX_BOOKSHELF,      /* 8 */
+    VX_CRAFTING,       /* 9 */
+    VX_WOOL_RED,       /* 10 */
+    VX_WOOL_BLUE,      /* 11 */
+    VX_SWITCH,         /* 12 墙角切换方块 */
 };
 
-/* 面朝向：0=+X 1=-X 2=+Y 3=-Y 4=+Z 5=-Z */
 #define VX_FACE_PX 0
 #define VX_FACE_NX 1
 #define VX_FACE_PY 2
@@ -66,26 +59,24 @@ enum {
 #define VX_FACE_PZ 4
 #define VX_FACE_NZ 5
 
-/* 指针状态（g_voxel3d_captured 的取值） */
 #define VX_PTR_FREE      0
 #define VX_PTR_CAPTURED  1
 
 typedef struct {
-    int bx, by, bz;    /* 展示框所在墙格 */
-    int face;          /* 贴附的面 */
-    int app_id;        /* 绑定的 g_apps 下标，-1=空 */
+    int bx, by, bz;
+    int face;
+    int app_id;
     int used;
 } voxel_frame;
 
-/* 全局状态 */
 extern int g_voxel3d_mode;         /* 0=Aqua 2D 桌面；1=3D 房间桌面 */
 extern int g_voxel3d_captured;     /* VX_PTR_FREE / VX_PTR_CAPTURED */
-extern int g_voxel3d_popup;        /* 保留兼容：恒 0（沉浸模式无弹窗） */
+extern int g_voxel3d_popup;        /* 保留兼容：恒 0 */
 
-/* 函数 */
-void voxel3d_init(void);           /* 加载材质、建房、读配置、初始相机 */
-void voxel3d_frame(void);          /* 一帧：排空键鼠 + 推进移动 + 渲染 + flip */
-void voxel3d_render(void);         /* 渲染到 g_fb.fb（sprite buffer，不含 flip） */
-void voxel3d_enter(void);          /* 从 Aqua 2D 桌面切回 3D 房间 */
+void voxel3d_init(void);
+void voxel3d_frame(void);
+void voxel3d_render(void);
+void voxel3d_enter(void);
+void voxel3d_set_cursor(int x, int y);   /* 串口 !M 绝对定位 3D 光标 */
 
 #endif /* DESHAB_VOXEL3D_H */

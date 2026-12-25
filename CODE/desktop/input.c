@@ -179,20 +179,20 @@ int dt_input_init(void) {
     return dkm_input_open(&g_input, (const struct dkm_kernel_api *)g_kernel_api);
 }
 
-static u8 g_inj[32];
+static u8 g_inj[128];
 static int g_inj_r, g_inj_w, g_inj_n;
 
 void dt_kbd_inject(u8 sc) {
-    if (g_inj_n >= 32) return;
+    if (g_inj_n >= 128) return;
     g_inj[g_inj_w] = sc;
-    g_inj_w = (g_inj_w + 1) & 31;
+    g_inj_w = (g_inj_w + 1) & 127;
     g_inj_n++;
 }
 
 int dt_kbd_poll(u8 *sc) {
     if (g_inj_n) {
         *sc = g_inj[g_inj_r];
-        g_inj_r = (g_inj_r + 1) & 31;
+        g_inj_r = (g_inj_r + 1) & 127;
         g_inj_n--;
         return 1;
     }
@@ -218,6 +218,12 @@ void ps2_mouse_init(void) {
 /* 3D 桌面：取原始相对位移（不更新 2D 光标坐标），供转视角使用。 */
 int dt_mouse_delta(int *dx, int *dy, u32 *btns) {
     return dkm_input_mouse_step(&g_input, dx, dy, btns);
+}
+
+/* 驱动维护的绝对光标坐标（FREE 光标以此为准，避免 CAPTURED/FREE 切换累加漂移） */
+void dt_mouse_pos(int *x, int *y) {
+    if (x) *x = g_input.mouse_x;
+    if (y) *y = g_input.mouse_y;
 }
 
 /* 返回 1 = 有新鼠标数据包（驱动坐标已更新）。 */

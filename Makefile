@@ -30,6 +30,13 @@ endif
 CC      ?= clang
 LD      ?= ld.lld
 PYTHON  ?= python3
+
+# 桌面运行所需字体包（.dbf）与裸 RGBA 纹理输出目录（位于 FAT32 ESP 分区下）
+FONT_TTF ?= $(SYSTEM)/ESP/system/font/simhei.ttf
+MKFONT    = $(ROOT)/CODE/font/mkfont.py
+FONT16    = $(SYSTEM)/ESP/system/font/simhei_16.dbf
+FONT24    = $(SYSTEM)/ESP/system/font/simhei_24.dbf
+TEX_DIR   = $(SYSTEM)/ESP/system/deshab64/desktop/textures
 PACK    ?= sudo bash
 EFI_LD  ?= lld-link
 
@@ -98,6 +105,7 @@ INJECT_TARGETS := $(addprefix inject-,$(VARIANTS))
 IMAGE_TARGETS := $(addprefix iso-,$(VARIANTS))
 .PHONY: all both $(VARIANTS) kernels apps drivers efi driver-hashes \
         $(INJECT_TARGETS) $(IMAGE_TARGETS) clean
+.PHONY: assets fonts textures mcpack
 
 # iso-* 共享 SYSTEM/ 注入点，-j 下必须串行打包
 all: kernels apps drivers efi
@@ -194,6 +202,7 @@ DESKTOP_OBJS := $(addprefix $(BTMP)/desktop_,$(notdir $(patsubst %.c,%.o,$(DESKT
 $(DESKTOP_OBJS): $(BTMP)/desktop_%.o: $(ROOT)/CODE/desktop/%.c
 	@mkdir -p $(BTMP)
 	$(CC) $(DRV_FLAGS) -c $< -o $@
+$(DESKTOP_OBJS): $(ROOT)/CODE/desktop/desktop.h $(ROOT)/CODE/desktop/voxel3d.h $(ROOT)/CODE/desktop/mcpack.h
 $(ROOT)/SYSTEM/ESP/driver/session/desktop.drv: $(DESKTOP_OBJS)
 	@mkdir -p $(dir $@)
 	$(LD) -r -o $@ $(DESKTOP_OBJS)
@@ -217,6 +226,7 @@ dsk: dsk-logo
 
 # ---- config injection (mirrors build.ps1 Build-ImageVariant) ----
 $(INJECT_TARGETS): inject-%:
+	@mkdir -p "$(dir $(SYSTEM)/ESP/system/user/use/firstInit.txt)" "$(SYSTEM)/ESP/system/deshab64"
 	@cp build/configs/$*/FUCK "$(SYSTEM)/ESP/system/deshab64/FUCK"
 	@cp build/configs/$*/firstInit.txt "$(SYSTEM)/ESP/system/user/use/firstInit.txt"
 	@echo "[build] Injected config variant=$* (FUCK + firstInit.txt)"
@@ -224,13 +234,40 @@ $(INJECT_TARGETS): inject-%:
 driver-hashes:
 	$(PYTHON) "$(ROOT)/tools/build/driver_hashes.py" "$(SYSTEM)/ESP"
 
+# ---- runtime font (.dbf) and RGBA textures (root Makefile previously never generated them) ----
+assets: fonts textures
+
+fonts: $(FONT16) $(FONT24)
+
+$(FONT16): $(MKFONT) $(FONT_TTF)
+	@mkdir -p $(dir $@)
+	@test -f "$(FONT_TTF)" || { echo "[build] missing $(FONT_TTF); override FONT_TTF=/path/to/cjk.ttf" >&2; exit 1; }
+	$(PYTHON) $(MKFONT) "$(FONT_TTF)" 16 "$@"
+
+$(FONT24): $(MKFONT) $(FONT_TTF)
+	@mkdir -p $(dir $@)
+	@test -f "$(FONT_TTF)" || { echo "[build] missing $(FONT_TTF); override FONT_TTF=/path/to/cjk.ttf" >&2; exit 1; }
+	$(PYTHON) $(MKFONT) "$(FONT_TTF)" 24 "$@"
+
+textures: $(TEX_DIR)/back.rgba $(TEX_DIR)/startMenuLogo.rgba
+
+$(TEX_DIR)/back.rgba: CODE/desktop/gen_textures.py
+	$(PYTHON) $< --tex-dir "$(TEX_DIR)"
+
+$(TEX_DIR)/startMenuLogo.rgba: $(TEX_DIR)/back.rgba
+	@test -f "$@" || $(PYTHON) CODE/desktop/gen_textures.py --tex-dir "$(TEX_DIR)"
+
+# 显式重新生成官方原版 MCPACK.BIN（默认用 git 内已提交的原版包，离线打包不会触发下载）
+mcpack:
+	$(PYTHON) CODE/desktop/gen_mcpack.py "$(TEX_DIR)/MCPACK.BIN"
+
 # ---- pack: GPT p1 FAT32 ESP + p2 ext4 (CODE/linux/pack_system_image.sh) ----
-$(IMAGE_TARGETS): iso-%: inject-% driver-hashes
+$(IMAGE_TARGETS): iso-%: inject-% driver-hashes assets
 	@mkdir -p $(ISO)
 	$(PACK) $(ROOT)/CODE/linux/pack_system_image.sh $(SYSTEM) $(ISO)/deshab-$*.img
 	@echo "[build] $* image done: $(ISO)/deshab-$*.img"
 
-$(VARIANTS): kernels apps drivers efi
+$(VARIANTS): kernels apps drivers efi assets
 	@$(MAKE) --no-print-directory iso-$@
 
 clean:

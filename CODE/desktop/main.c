@@ -11,7 +11,11 @@
 #include "../DKM/dkm_shared.h"  /* P4e: DKM 驱动 ABI（driver_init/desc/kernel_api/bus） */
 #include "desktop.h"
 #include "zhfont.h"       /* M1: 中文位图字库（dbf 加载 + 中英混排渲染） */
-#include "wallpaper.h"   /* M2: 壁纸背景层缓存 */
+#include "wallpaper.h"
+#include "voxel3d.h"
+#ifdef DESHAB_HOST
+int host_pump_and_present(void);
+#endif   /* M2: 壁纸背景层缓存 */
 #include "textures.h"    /* M2: 启动背景/开机 logo/开始菜单 logo 纹理 */
 #include "glass.h"       /* 壁纸毛玻璃缓存 */
 #include "aqua_theme.h"  /* 顶栏高度（拖拽上界） */
@@ -136,6 +140,8 @@ const pe_service *g_pe_svc = 0;
 
 static int g_booted = 0;
 static int g_serial_test = 0;
+/* 串口 !C / !R 点击计数：避免同一帧多条点击命令被布尔标志合并 */
+int g_serial_left_clicks = 0, g_serial_right_clicks = 0;
 
 /* ============================================================
  *  M2: FUCK 配置解析（[desktop] fluent=）
@@ -490,6 +496,136 @@ static int desktop_spawn(void) {
     return 1;
 }
 
+/* dev 串口测试（一行一条，以 ! 开头，CR/LF 结束）：
+ *   !M x y   光标移到绝对坐标（3D FREE 光标同步移动）
+ *   !C / !R  左键 / 右键单击
+ *   !K hh    注入 Set-1 扫描码（两位十六进制，如 1C=Enter）
+ *   !T text  把字母数字打成扫描码
+ * 3D 与 2D 主循环共用：放在 3D 独占分支之前调用，3D 不再漏掉 !M/!K/!T。
+ * 每次排空 UART FIFO（预算 128 字节），避免长 !T 行拖几十帧。 */
+static void desktop_poll_serial(int *need_redraw_io) {
+    int need_redraw = need_redraw_io ? *need_redraw_io : 0;
+    static char line[96];
+    static int llen, armed;
+    for (int budget = 0; budget < 128; budget++) {
+        if (!(inb(COM1 + 5) & 1)) break;
+        unsigned char ch = inb(COM1);
+        if (g_serial_test && (armed || ch == '!')) {
+            if (!armed) { armed = 1; llen = 0; continue; }
+            if (ch == '\n' || ch == '\r') {
+                line[llen] = 0;
+                armed = 0;
+                llen = 0;
+                if (line[0] == 'M') {
+                    int x = 0, y = 0, i = 1, sign = 1;
+                    while (line[i] == ' ') i++;
+                    if (line[i] == '-') { sign = -1; i++; }
+                    while (line[i] >= '0' && line[i] <= '9') { x = x * 10 + line[i] - '0'; i++; }
+                    x *= sign; sign = 1;
+                    while (line[i] == ' ') i++;
+                    if (line[i] == '-') { sign = -1; i++; }
+                    while (line[i] >= '0' && line[i] <= '9') { y = y * 10 + line[i] - '0'; i++; }
+                    y *= sign;
+                    if (x < 0) x = 0;
+                    if (y < 0) y = 0;
+                    if (g_fb_w && x >= (int)g_fb_w) x = (int)g_fb_w - 1;
+                    if (g_fb_h && y >= (int)g_fb_h) y = (int)g_fb_h - 1;
+                    g_mouse_x = x; g_mouse_y = y;
+                    voxel3d_set_cursor(x, y);
+                    slog("serial !M");
+                    need_redraw = 1;
+                } else if (line[0] == 'C') {
+                    g_serial_left_clicks++;
+                    g_left_pressed = 1;
+                    g_left_released = 1;
+                    slog("serial !C");
+                } else if (line[0] == 'R') {
+                    g_serial_right_clicks++;
+                    g_right_pressed = 1;
+                    slog("serial !R");
+                } else if (line[0] == 'K') {
+                    int i = 1, v = 0, n = 0;
+                    while (line[i] == ' ') i++;
+                    while (n < 2 && line[i]) {
+                        char c = line[i++];
+                        int d = (c >= '0' && c <= '9') ? c - '0' :
+                                (c >= 'a' && c <= 'f') ? c - 'a' + 10 :
+                                (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+                        if (d < 0) break;
+                        v = (v << 4) | d; n++;
+                    }
+                    if (n) { dt_kbd_inject((u8)v); slog("serial !K"); }
+                } else if (line[0] == 'T') {
+                    static const char alpha[] = "qwertyuiopasdfghjklzxcvbnm";
+                    static const u8 alpha_sc[] = {
+                        0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,
+                        0x1E,0x1F,0x20,0x21,0x22,0x23,0x24,0x25,0x26,
+                        0x2C,0x2D,0x2E,0x2F,0x30,0x31,0x32
+                    };
+                    int i = 1;
+                    while (line[i] == ' ') i++;
+                    for (; line[i]; i++) {
+                        unsigned char c = (unsigned char)line[i];
+                        int shift = 0;
+                        u8 sc = 0;
+                        if (c >= 'A' && c <= 'Z') { shift = 1; c = (unsigned char)(c + 32); }
+                        if (c >= 'a' && c <= 'z') {
+                            for (int k = 0; k < 26; k++) if (alpha[k] == c) { sc = alpha_sc[k]; break; }
+                        } else if (c >= '1' && c <= '9') sc = (u8)(0x02 + c - '1');
+                        else if (c == '0') sc = 0x0B;
+                        else if (c == ' ') sc = 0x39;
+                        else if (c == '-') sc = 0x0C;
+                        else if (c == '=') sc = 0x0D;
+                        if (!sc) continue;
+                        if (shift) dt_kbd_inject(0x2A);
+                        dt_kbd_inject(sc);
+                        dt_kbd_inject((u8)(sc | 0x80));
+                        if (shift) dt_kbd_inject(0xAA);
+                    }
+                    slog("serial !T");
+                }
+            } else if (llen < (int)sizeof(line) - 1) {
+                line[llen++] = (char)ch;
+            }
+        } else if (ch == '2') {
+            slog("serial 2: launch KDE");
+            launch_app_by_name("kde");
+            need_redraw = 1;
+        } else if (ch == '3') {
+            slog("serial 3: launchpad toggle");
+            launchpad_toggle();
+            need_redraw = 1;
+        } else if (ch == '4') {
+            slog("serial 4: control center toggle");
+            taskbar_cc_toggle();
+            need_redraw = 1;
+        } else if (ch == '5') {
+            slog("serial 5: launch sysinfo.exe");
+            if (launch_app_by_name("sysinfo")) need_redraw = 1;
+        } else if (ch == '6') {
+            slog("serial 6: launch clock.exe");
+            if (launch_app_by_name("clock")) need_redraw = 1;
+        } else if (ch == '7') {
+            slog("serial 7: launch diskinfo.elf");
+            if (launch_app_by_name("diskinfo")) need_redraw = 1;
+        } else if (ch == '8') {
+            slog("serial 8: close overlays");
+            launchpad_close();
+            menubar_close_menus();
+            taskbar_cards_close();
+            need_redraw = 1;
+        } else if (ch >= 'a' && ch <= 'f') {
+            static const char *names[6] = {
+                "shell", "cmd", "browser", "settings", "proedit", "editor"
+            };
+            slog("serial a-f: launch by name");
+            launch_app_by_name(names[ch - 'a']);
+            need_redraw = 1;
+        }
+    }
+    if (need_redraw_io) *need_redraw_io = need_redraw;
+}
+
 static int desktop_run(void) {
     const struct dkm_kernel_api *api = g_dsk_api;
     slog("boot");
@@ -669,11 +805,29 @@ static int desktop_run(void) {
         int need_redraw = 0;
         int moved = 0;
 
+        /* 串口测试在 3D 分支之前执行：3D 也能收 !M/!C/!R/!K/!T */
+        desktop_poll_serial(&need_redraw);
+
         /* P2: 3D 房间桌面独占帧循环（含自身键鼠/移动/渲染/flip/sleep） */
         if (g_voxel3d_mode) {
+            /* 3D 消费计数点击并清掉 2D 标志，防止切回 2D 时重放一次点击 */
+            g_left_pressed = 0;
+            g_left_released = 0;
+            g_right_pressed = 0;
             voxel3d_frame();
+            if (!g_voxel3d_mode) {
+                /* F3 / 启动应用 / 墙角开关切回 2D：本帧立即全量重绘 2D，杜绝 3D 残帧 */
+                g_serial_left_clicks = 0;
+                g_serial_right_clicks = 0;
+                g_full_redraw = 1;
+                redraw_all();
+                flip_buffer();
+                slog("[voxel3d] 2D desktop full redraw after 3D exit");
+            }
             continue;
         }
+        g_serial_left_clicks = 0;
+        g_serial_right_clicks = 0;
 
         /* Guest 进度横幅：100ms 采样，有变化才重绘 */
         if (guest_banner_tick()) need_redraw = 1;
@@ -728,133 +882,6 @@ static int desktop_run(void) {
 
         /* 鼠标：排空所有数据包 */
         while (ps2_mouse_poll()) moved = 1;
-
-        /* dev 串口测试（一行一条，以 ! 开头，CR/LF 结束）：
-         *   !M x y   光标移到绝对坐标
-         *   !C / !R  左键 / 右键单击
-         *   !K hh    注入 Set-1 扫描码（两位十六进制，如 1C=Enter）
-         *   !T text  把字母数字打成扫描码
-         * 非 ! 的单字节仍走下面的启动通道。 */
-        {
-            static char line[80];
-            static int llen, armed;
-            unsigned char ch = 0;
-            int have = 0;
-            if (inb(COM1 + 5) & 1) { ch = inb(COM1); have = 1; }
-            if (have && g_serial_test && (armed || ch == '!')) {
-                have = 0;
-                if (!armed) { armed = 1; llen = 0; }
-                else if (ch == '\n' || ch == '\r') {
-                line[llen] = 0;
-                armed = 0;
-                if (line[0] == 'M') {
-                    int x = 0, y = 0, i = 1, sign = 1;
-                    while (line[i] == ' ') i++;
-                    if (line[i] == '-') { sign = -1; i++; }
-                    while (line[i] >= '0' && line[i] <= '9') { x = x * 10 + line[i] - '0'; i++; }
-                    x *= sign; sign = 1;
-                    while (line[i] == ' ') i++;
-                    if (line[i] == '-') { sign = -1; i++; }
-                    while (line[i] >= '0' && line[i] <= '9') { y = y * 10 + line[i] - '0'; i++; }
-                    y *= sign;
-                    if (x < 0) x = 0;
-                    if (y < 0) y = 0;
-                    if (g_fb_w && x >= (int)g_fb_w) x = (int)g_fb_w - 1;
-                    if (g_fb_h && y >= (int)g_fb_h) y = (int)g_fb_h - 1;
-                    g_mouse_x = x; g_mouse_y = y;
-                    slog("serial !M");
-                    need_redraw = 1;
-                } else if (line[0] == 'C') {
-                    g_left_pressed = 1;
-                    g_left_released = 1;
-                    slog("serial !C");
-                } else if (line[0] == 'R') {
-                    g_right_pressed = 1;
-                    slog("serial !R");
-                } else if (line[0] == 'K') {
-                    int i = 1, v = 0, n = 0;
-                    while (line[i] == ' ') i++;
-                    while (n < 2 && line[i]) {
-                        char c = line[i++];
-                        int d = (c >= '0' && c <= '9') ? c - '0' :
-                                (c >= 'a' && c <= 'f') ? c - 'a' + 10 :
-                                (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
-                        if (d < 0) break;
-                        v = (v << 4) | d; n++;
-                    }
-                    if (n) { dt_kbd_inject((u8)v); slog("serial !K"); }
-                } else if (line[0] == 'T') {
-                    static const char alpha[] = "qwertyuiopasdfghjklzxcvbnm";
-                    static const u8 alpha_sc[] = {
-                        0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,
-                        0x1E,0x1F,0x20,0x21,0x22,0x23,0x24,0x25,0x26,
-                        0x2C,0x2D,0x2E,0x2F,0x30,0x31,0x32
-                    };
-                    int i = 1;
-                    while (line[i] == ' ') i++;
-                    for (; line[i]; i++) {
-                        unsigned char c = (unsigned char)line[i];
-                        int shift = 0;
-                        u8 sc = 0;
-                        if (c >= 'A' && c <= 'Z') { shift = 1; c = (unsigned char)(c + 32); }
-                        if (c >= 'a' && c <= 'z') {
-                            for (int k = 0; k < 26; k++) if (alpha[k] == c) { sc = alpha_sc[k]; break; }
-                        } else if (c >= '1' && c <= '9') sc = (u8)(0x02 + c - '1');
-                        else if (c == '0') sc = 0x0B;
-                        else if (c == ' ') sc = 0x39;
-                        else if (c == '-') sc = 0x0C;
-                        else if (c == '=') sc = 0x0D;
-                        if (!sc) continue;
-                        if (shift) dt_kbd_inject(0x2A);
-                        dt_kbd_inject(sc);
-                        dt_kbd_inject((u8)(sc | 0x80));
-                        if (shift) dt_kbd_inject(0xAA);
-                    }
-                    slog("serial !T");
-                }
-                llen = 0;
-            } else if (llen < 79) {
-                line[llen++] = (char)ch;
-            }
-            }
-            if (have) {
-            if (ch == '2') {
-                slog("serial 2: launch KDE");
-                launch_app_by_name("kde");
-                need_redraw = 1;
-            } else if (ch == '3') {
-                slog("serial 3: launchpad toggle");
-                launchpad_toggle();
-                need_redraw = 1;
-            } else if (ch == '4') {
-                slog("serial 4: control center toggle");
-                taskbar_cc_toggle();
-                need_redraw = 1;
-            } else if (ch == '5') {
-                slog("serial 5: launch sysinfo.exe");
-                if (launch_app_by_name("sysinfo")) need_redraw = 1;
-            } else if (ch == '6') {
-                slog("serial 6: launch clock.exe");
-                if (launch_app_by_name("clock")) need_redraw = 1;
-            } else if (ch == '7') {
-                slog("serial 7: launch diskinfo.elf");
-                if (launch_app_by_name("diskinfo")) need_redraw = 1;
-            } else if (ch == '8') {
-                slog("serial 8: close overlays");
-                launchpad_close();
-                menubar_close_menus();
-                taskbar_cards_close();
-                need_redraw = 1;
-            } else if (ch >= 'a' && ch <= 'f') {
-                static const char *names[6] = {
-                    "shell", "cmd", "browser", "settings", "proedit", "editor"
-                };
-                slog("serial a-f: launch by name");
-                launch_app_by_name(names[ch - 'a']);
-                need_redraw = 1;
-            }
-            }
-        }
 
         if (g_left_pressed) {
             g_left_pressed = 0;
@@ -987,6 +1014,10 @@ static int desktop_run(void) {
             cursor_draw(g_mouse_x, g_mouse_y);
             flip_rect(g_mouse_x, g_mouse_y, CURSOR_SIZE, CURSOR_SIZE);
         }
+
+#ifdef DESHAB_HOST
+        if (host_pump_and_present()) { g_quit = 1; break; }
+#endif
 
         /* P6b：桌面是长驻任务，每帧让出 1ms——否则忙等会吃掉整个时间片。
          * 无调度器 API 时退回 pause 忙等（旧行为）。 */

@@ -10,6 +10,9 @@
  * 主循环每帧末尾调用 host_pump_and_present() 上传 back buffer 并 pump 事件。
  */
 #include "host_main.h"
+#include "host_host.h"
+#include "../DKM/dkm_input.h"
+#include <sys/mman.h>
 
 #include <SDL2/SDL.h>
 #include <stdio.h>
@@ -38,6 +41,7 @@ static struct {
     int btn;           /* bit0=左 bit1=右 */
     int prev_btn;      /* 上次 poll 时的按键状态 */
     int changed;       /* 自上次 poll 以来有变化 */
+    unsigned int packets; /* 单调包计数（供 srv.input.mouse.poll） */
 } g_mse = { 400, 300, 0, 0, 0 };
 
 /* ---- 键盘扫描码队列（SDL 键事件 → set-1 字节序列） ---- */
@@ -154,17 +158,15 @@ static void handle_key_event(SDL_Scancode sc, int down) {
     kb_push(down ? code : (u8)(code | 0x80));
 }
 
-/* ---- 帧末 pump + present ---- */
+/* ---- 帧末 pump + present（带 SDL_Delay 让宿主主循环约 1ms 一帧） ---- */
 int host_pump_and_present(void) {
     int quit = 0;
-    /* 上传 back buffer 到 SDL texture 并 present */
     if (g_tex && g_host_backbuf) {
         SDL_UpdateTexture(g_tex, NULL, g_host_backbuf, g_fb_w * 4);
         SDL_RenderClear(g_rend);
         SDL_RenderCopy(g_rend, g_tex, NULL, NULL);
         SDL_RenderPresent(g_rend);
     }
-    /* pump 事件 */
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         switch (ev.type) {
@@ -174,6 +176,7 @@ int host_pump_and_present(void) {
         case SDL_MOUSEMOTION:
             g_mse.x = ev.motion.x;
             g_mse.y = ev.motion.y;
+            g_mse.packets++;
             g_mse.changed = 1;
             break;
         case SDL_MOUSEBUTTONDOWN:
@@ -181,75 +184,78 @@ int host_pump_and_present(void) {
             int down = (ev.type == SDL_MOUSEBUTTONDOWN);
             if (ev.button.button == SDL_BUTTON_LEFT) {
                 if (down) g_mse.btn |= 1; else g_mse.btn &= ~1;
-                g_mse.changed = 1;
             } else if (ev.button.button == SDL_BUTTON_RIGHT) {
                 if (down) g_mse.btn |= 2; else g_mse.btn &= ~2;
-                g_mse.changed = 1;
-            }
+            } else if (ev.button.button == SDL_BUTTON_MIDDLE) {
+                if (down) g_mse.btn |= 4; else g_mse.btn &= ~4;
+            } else break;
+            g_mse.packets++;
+            g_mse.changed = 1;
             break;
         }
         case SDL_KEYDOWN:
-        case SDL_KEYUP: {
-            /* 忽略重复事件（SDL_KEYDOWN 带 repeat>0） */
-            if (ev.key.repeat) break;
-            handle_key_event(ev.key.keysym.scancode, ev.type == SDL_KEYDOWN);
+        case SDL_KEYUP:
+            if (!ev.key.repeat) handle_key_event(ev.key.keysym.scancode, ev.type == SDL_KEYDOWN);
             break;
         }
-        }
     }
+    SDL_Delay(1);
     return quit;
 }
 
-/* ---- block 后端：deshab.img GPT ESP 文件 ---- */
-static int   g_img_fd = -1;
-static u64   g_esp_byte_off = 0;   /* ESP 分区起始字节偏移 */
+/* 追加 mouse 包计数器字段（SDL 事件驱动 packet_count） */
+/* ---- 宿主 FAT32 卷块后端（直接读写 GPT ESP 分区内的扇区） ---- */
+static int g_img_fd = -1;
+static u64 g_esp_byte_off = 0;
+static u64 g_esp_lba_count = 0;
+static int g_fb_width_arg = 1280, g_fb_height_arg = 720;
 
-/* 读取 img LBA1 GPT header，定位 ESP 分区起始 LBA。失败回退 2048。 */
-static u64 find_esp_offset(int fd) {
+static int find_esp_offset(int fd, u64 *byte_off, u64 *lba_cnt) {
     u8 hdr[512];
-    if (pread(fd, hdr, 512, 512) != 512) return 2048 * 512;
-    /* GPT signature "EFI PART" */
-    if (memcmp(hdr, "EFI PART", 8) != 0) return 2048 * 512;
+    if (pread(fd, hdr, 512, 512) != 512 || memcmp(hdr, "EFI PART", 8) != 0) {
+        *byte_off = 2048ULL * 512ULL;
+        *lba_cnt = 0;
+        return 0;
+    }
     u64 entries_lba = 0;
     u32 entry_count = 0, entry_size = 0;
     memcpy(&entries_lba, hdr + 72, 8);
     memcpy(&entry_count, hdr + 80, 4);
-    memcpy(&entry_size,  hdr + 84, 4);
-    if (entry_size < 56 || entry_count == 0 || entry_count > 256) return 2048 * 512;
-    /* ESP 类型 GUID（混合字节序）：c12a7328-f81f-11d2-ba4b-00a0c93ec93b */
+    memcpy(&entry_size, hdr + 84, 4);
+    if (entry_size < 56 || entry_count == 0 || entry_count > 256) return -1;
     static const u8 esp_guid[16] = {
         0x28,0x73,0x2a,0xc1, 0x1f,0xf8, 0xd2,0x11,
         0xba,0x4b, 0x00,0xa0,0xc9,0x3e,0xc9,0x3b
     };
     u8 *entries = (u8 *)malloc((u64)entry_count * entry_size);
-    if (!entries) return 2048 * 512;
-    u64 entries_byte = entries_lba * 512;
-    ssize_t got = pread(fd, entries, (u64)entry_count * entry_size, entries_byte);
-    if (got <= 0) { free(entries); return 2048 * 512; }
-    u64 esp_lba = 0;
+    if (!entries) return -1;
+    ssize_t got = pread(fd, entries, (u64)entry_count * entry_size, (off_t)(entries_lba * 512));
     int found = 0;
-    for (u32 i = 0; i < entry_count; i++) {
+    for (u32 i = 0; got == (ssize_t)((u64)entry_count * entry_size) && i < entry_count; i++) {
         u8 *e = entries + (u64)i * entry_size;
         if (memcmp(e, esp_guid, 16) == 0) {
-            memcpy(&esp_lba, e + 32, 8);
+            u64 first_lba = 0, last_lba = 0;
+            memcpy(&first_lba, e + 32, 8);
+            memcpy(&last_lba, e + 40, 8);
+            *byte_off = first_lba * 512ULL;
+            *lba_cnt = last_lba >= first_lba ? (last_lba - first_lba + 1) : 0;
             found = 1;
             break;
         }
     }
     free(entries);
-    return found ? (esp_lba * 512) : (2048 * 512);
+    return found ? 0 : -1;
 }
 
-/* block_read/write：desktop 期望 int (u32 index, u64 lba, u32 count, void* buf)
- * index 固定 0；扇区 512 字节；偏移 = esp_byte_off + lba*512。 */
 static int host_block_read(u32 index, u64 lba, u32 count, void *buf) {
     (void)index;
-    if (g_img_fd < 0) return -1;
+    if (g_img_fd < 0 || count == 0) return -1;
+    if (g_esp_lba_count && (lba >= g_esp_lba_count || (u64)count > g_esp_lba_count - lba)) return -1;
     u64 off = g_esp_byte_off + lba * 512ULL;
     u64 total = (u64)count * 512ULL;
     u8 *p = (u8 *)buf;
     while (total > 0) {
-        ssize_t n = pread(g_img_fd, p, total, off);
+        ssize_t n = pread(g_img_fd, p, total, (off_t)off);
         if (n <= 0) return -1;
         p += n; off += (u64)n; total -= (u64)n;
     }
@@ -258,67 +264,185 @@ static int host_block_read(u32 index, u64 lba, u32 count, void *buf) {
 
 static int host_block_write(u32 index, u64 lba, u32 count, const void *buf) {
     (void)index;
-    if (g_img_fd < 0) return -1;
+    if (g_img_fd < 0 || count == 0) return -1;
+    if (g_esp_lba_count && (lba >= g_esp_lba_count || (u64)count > g_esp_lba_count - lba)) return -1;
     u64 off = g_esp_byte_off + lba * 512ULL;
     u64 total = (u64)count * 512ULL;
     const u8 *p = (const u8 *)buf;
     while (total > 0) {
-        ssize_t n = pwrite(g_img_fd, p, total, off);
+        ssize_t n = pwrite(g_img_fd, p, total, (off_t)off);
         if (n <= 0) return -1;
         p += n; off += (u64)n; total -= (u64)n;
     }
+    fsync(g_img_fd);
     return 0;
 }
 
-/* ---- 伪造 kernel_api：让 dsk_entry 现有 block 获取路径零改动 ----
- * desktop/main.c: u64 blk = *(u64*)(ctx->dkm_kernel_api + 0xA8);
- *                 g_block_read  = *(u64*)(blk + 16);
- *                 g_block_write = *(u64*)(blk + 24);
- * 故 host_kernel_api 偏移 0xA8 处填 &host_block_api；
- * host_block_api[2] = read, [3] = write（偏移 16/24）。 */
-static u64 host_block_api[8];
-static u8  host_kernel_api[0xB0 + 8];
+/* ---- 宿主 DKM 服务总线（精简但契约完整） ---- */
+#define HOST_SVC_MAX 32
+struct host_svc { char name[64]; void *fn; u32 ver; };
+static struct host_svc g_svcs[HOST_SVC_MAX];
+static int g_svc_n = 0;
 
-static void build_fake_kernel_api(void) {
-    memset(host_kernel_api, 0, sizeof(host_kernel_api));
-    memset(host_block_api, 0, sizeof(host_block_api));
-    host_block_api[2] = (u64)(uintptr_t)host_block_read;
-    host_block_api[3] = (u64)(uintptr_t)host_block_write;
-    *(u64 *)(host_kernel_api + 0xA8) = (u64)(uintptr_t)host_block_api;
+static int host_svc_register(const char *name, u32 ver, void *fn) {
+    for (int i = 0; i < g_svc_n; i++) {
+        if (strcmp(g_svcs[i].name, name) == 0) { g_svcs[i].fn = fn; g_svcs[i].ver = ver; return 0; }
+    }
+    if (g_svc_n >= HOST_SVC_MAX || !name || !fn) return -1;
+    size_t n = strlen(name);
+    if (n >= sizeof(g_svcs[0].name)) n = sizeof(g_svcs[0].name) - 1;
+    memcpy(g_svcs[g_svc_n].name, name, n);
+    g_svcs[g_svc_n].name[n] = 0;
+    g_svcs[g_svc_n].fn = fn;
+    g_svcs[g_svc_n].ver = ver;
+    g_svc_n++;
+    return 0;
 }
 
-/* ---- main ---- */
+static int host_svc_lookup(const char *name, void **out_fn, u32 *out_ver) {
+    if (!name || !out_fn) return -1;
+    for (int i = 0; i < g_svc_n; i++) {
+        if (strcmp(g_svcs[i].name, name) == 0) {
+            *out_fn = g_svcs[i].fn;
+            if (out_ver) *out_ver = g_svcs[i].ver;
+            return 0;
+        }
+    }
+    *out_fn = NULL;
+    return -1;
+}
+
+static int host_svc_probe(const char *name, void **out_fn, u32 *out_ver) {
+    return host_svc_lookup(name, out_fn, out_ver);
+}
+
+/* ---- 输入服务实现 ---- */
+static int host_kbd_poll_svc(u8 *out, u32 cap) {
+    u32 n = 0;
+    while (n < cap) {
+        u8 sc = 0;
+        if (!host_kb_poll(&sc)) break;
+        out[n++] = sc;
+    }
+    return (int)n;
+}
+
+static int host_mouse_poll_svc(dkm_input_mouse *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    out->magic = DKM_INPUT_MOUSE_MAGIC;
+    out->version = 1;
+    out->x = g_mse.x;
+    out->y = g_mse.y;
+    out->buttons = (u32)g_mse.btn;
+    out->packet_count = g_mse.packets;
+    out->max_x = g_fb_width_arg - 1;
+    out->max_y = g_fb_height_arg - 1;
+    return 0;
+}
+
+static const char *host_cfg_get(const char *section, const char *key) {
+    if (section && strcmp(section, "desktop") == 0 && key && strcmp(key, "serial_test") == 0)
+        return "1";
+    return NULL;
+}
+
+static void host_log_info(const char *m)  { fprintf(stderr, "%s\n", m ? m : ""); fflush(stderr); }
+static void host_log_warn(const char *m)  { fprintf(stderr, "[WARN] %s\n", m ? m : ""); fflush(stderr); }
+static void host_log_err(const char *m)   { fprintf(stderr, "[ERR] %s\n", m ? m : ""); fflush(stderr); }
+static void host_log_panic(const char *m) { fprintf(stderr, "[PANIC] %s\n", m ? m : ""); fflush(stderr); }
+
+static const struct dkm_log_api g_log_api = {
+    host_log_info, host_log_warn, host_log_err, host_log_panic
+};
+static const struct dkm_bus_api g_bus_api = {
+    0x42555331u, 1, host_svc_register, NULL, host_svc_lookup, host_svc_probe, NULL, NULL
+};
+static const struct dkm_block_api g_block_api = {
+    NULL, NULL, host_block_read, host_block_write, NULL, NULL, NULL, NULL
+};
+
+/* ---- desktop/main.c / input.c 在 DESHAB_HOST 下调用的 host_* 接口 ---- */
+void host_outb(unsigned short port, unsigned char value) { (void)port; (void)value; }
+unsigned char host_inb(unsigned short port) { (void)port; return 0; }
+void host_serial_char(char c) { host_log_char(c); }
+
+void host_rtc_read(int *yy, int *mo, int *dd, int *hh, int *mi, int *ss) {
+    time_t t = time(NULL);
+    struct tm *lt = localtime(&t);
+    if (yy) *yy = lt->tm_year + 1900;
+    if (mo) *mo = lt->tm_mon + 1;
+    if (dd) *dd = lt->tm_mday;
+    if (hh) *hh = lt->tm_hour;
+    if (mi) *mi = lt->tm_min;
+    if (ss) *ss = lt->tm_sec;
+}
+
+int host_rtc_day_sec(void) { return host_rtc_seconds(); }
+
+unsigned long long host_tsc_calibrate(void) {
+    /* desktop.h 的 rdtsc 在宿主机也是真 CPU rdtsc，实测其频率保持双击阈值单位一致 */
+    struct timespec a, b;
+    u64 t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    __asm__ volatile("rdtsc" : "=a"(*(u32 *)&t0), "=d"(*((u32 *)&t0 + 1)));
+    usleep(50000);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    __asm__ volatile("rdtsc" : "=a"(*(u32 *)&t1), "=d"(*((u32 *)&t1 + 1)));
+    u64 ns = (u64)(b.tv_sec - a.tv_sec) * 1000000000ULL + (u64)(b.tv_nsec - a.tv_nsec);
+    return ns ? (t1 - t0) * 1000000000ULL / ns : 1000000000ULL;
+}
+
+void host_fatal_halt(const char *sym) {
+    fprintf(stderr, "[host] desktop_fatal: %s\n", sym ? sym : "(null)");
+    exit(2);
+}
+void host_demo_quit(void) { exit(0); }
+void host_demo_unapp(const char *what) {
+    fprintf(stderr, "[host] external app skipped on Linux host: %s\n", what ? what : "");
+}
+
+extern int g_quit;
+extern int driver_init(const struct dkm_kernel_api *api, void *handle);
+
 int main(int argc, char **argv) {
     const char *img_path = "../../ISO/deshab.img";
-    int width = 1280, height = 720;
+    int width = 1280, height = 800;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--img") == 0 && i + 1 < argc) { img_path = argv[++i]; continue; }
-        if (strcmp(argv[i], "--width") == 0 && i + 1 < argc)  { width  = atoi(argv[++i]); continue; }
+        if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) { width = atoi(argv[++i]); continue; }
         if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) { height = atoi(argv[++i]); continue; }
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             fprintf(stderr, "usage: desktop_host [--img PATH] [--width W] [--height H]\n");
             return 0;
         }
     }
-    g_fb_w = width; g_fb_h = height;
+    g_fb_width_arg = width;
+    g_fb_height_arg = height;
 
-    /* 打开镜像 */
     g_img_fd = open(img_path, O_RDWR);
     if (g_img_fd < 0) {
-        /* 只读回退 */
-        g_img_fd = open(img_path, O_RDONLY);
-        if (g_img_fd < 0) {
-            fprintf(stderr, "[host] cannot open %s: ", img_path);
-            perror("");
-            return 1;
-        }
-        fprintf(stderr, "[host] warning: %s opened read-only, FAT32 writes will fail\n", img_path);
+        fprintf(stderr, "[host] cannot open %s: ", img_path);
+        perror("");
+        return 1;
     }
-    g_esp_byte_off = find_esp_offset(g_img_fd);
-    fprintf(stderr, "[host] img=%s esp_off=%llu width=%d height=%d\n",
-            img_path, (unsigned long long)g_esp_byte_off, width, height);
+    if (find_esp_offset(g_img_fd, &g_esp_byte_off, &g_esp_lba_count) != 0) {
+        fprintf(stderr, "[host] ESP partition not found in GPT image\n");
+        return 1;
+    }
+    fprintf(stderr, "[host] img=%s esp_off=%llu lbas=%llu\n",
+            img_path, (unsigned long long)g_esp_byte_off, (unsigned long long)g_esp_lba_count);
 
-    /* SDL */
+    /* 裸机桌面把 sprite/字库/PE 放在 0x7000000..0x9000000 固定物理区；宿主匿名映射该区域。 */
+    size_t phys_span = 0x2000000UL;
+    void *mapped = mmap((void *)(uintptr_t)0x7000000ULL, phys_span,
+                        PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (mapped == MAP_FAILED) {
+        perror("[host] mmap fixed sprite/font region");
+        return 1;
+    }
+
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         fprintf(stderr, "[host] SDL_Init: %s\n", SDL_GetError());
         return 1;
@@ -334,43 +458,38 @@ int main(int argc, char **argv) {
                               SDL_TEXTUREACCESS_STREAMING, width, height);
     if (!g_tex) { fprintf(stderr, "[host] SDL_CreateTexture: %s\n", SDL_GetError()); return 1; }
 
-    /* back buffer + sprite buffer */
-    size_t fbsz = (size_t)width * height * 4;
-    g_host_backbuf = (u8 *)malloc(fbsz);
-    g_host_sprite  = (u8 *)malloc(fbsz);
-    if (!g_host_backbuf || !g_host_sprite) {
-        fprintf(stderr, "[host] alloc buffer failed\n");
+    u8 *backbuf = (u8 *)calloc(1, (size_t)width * height * 4);
+    if (!backbuf) return 1;
+    g_host_backbuf = backbuf;   /* 让 host_pump_and_present 上传到真实帧缓冲 */
+
+    host_svc_register("srv.input.kbd.poll", 1, (void *)host_kbd_poll_svc);
+    host_svc_register("srv.input.mouse.poll", 1, (void *)host_mouse_poll_svc);
+    host_svc_register("kern.config.get", 1, (void *)host_cfg_get);
+
+    struct dkm_kernel_api api;
+    memset(&api, 0, sizeof(api));
+    api.version = 1;
+    api.size = (u32)sizeof(api);
+    api.log = &g_log_api;
+    api.bus = &g_bus_api;
+    api.block = &g_block_api;
+    api.fb_address = backbuf;
+    api.fb_width = (u64)width;
+    api.fb_height = (u64)height;
+    api.fb_pitch = (u64)width * 4;
+    api.fb_bpp = 32;
+
+    if (driver_init(&api, NULL) != 0) {
+        fprintf(stderr, "[host] driver_init failed\n");
         return 1;
     }
-    memset(g_host_backbuf, 0, fbsz);
-    memset(g_host_sprite, 0, fbsz);
-
-    build_fake_kernel_api();
-
-    /* 构造 dsk_boot_context */
-    dsk_boot_context ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.magic                = DSK_BOOT_MAGIC;
-    ctx.abi_version          = DSK_BOOT_ABI_VERSION;
-    ctx.size                 = sizeof(ctx);
-    ctx.framebuffer_address  = (u64)(uintptr_t)g_host_backbuf;
-    ctx.framebuffer_width    = (u64)width;
-    ctx.framebuffer_height   = (u64)height;
-    ctx.framebuffer_pitch    = (u64)width * 4;
-    ctx.framebuffer_bpp      = 32;
-    ctx.dkm_kernel_api       = (u64)(uintptr_t)host_kernel_api;
-    /* reserved[5]=0：无 linux_compat 服务，桌面侧 g_lxc_svc 保持 NULL */
-
-    fprintf(stderr, "[host] entering dsk_entry\n");
-    dsk_entry(&ctx);
-    fprintf(stderr, "[host] dsk_entry returned, exiting\n");
-
-    SDL_DestroyTexture(g_tex);
-    SDL_DestroyRenderer(g_rend);
-    SDL_DestroyWindow(g_win);
-    SDL_Quit();
-    if (g_img_fd >= 0) close(g_img_fd);
-    free(g_host_backbuf);
-    free(g_host_sprite);
+    int (*run_fn)(void) = NULL;
+    void *p = NULL;
+    if (host_svc_lookup("srv.desktop.run", &p, NULL) != 0 || !p) {
+        fprintf(stderr, "[host] srv.desktop.run not registered\n");
+        return 1;
+    }
+    run_fn = (int (*)(void))p;
+    run_fn();
     return 0;
 }

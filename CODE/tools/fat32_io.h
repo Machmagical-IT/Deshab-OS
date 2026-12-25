@@ -81,6 +81,39 @@ static inline int f32_write_sectors(u32 lba, u32 count, const u8 *buf) {
     return f32_blk_write ? f32_blk_write(0, (u64)lba + f32_lba_base, count, buf) : -1;
 }
 
+/* FAT32 表项安全读写：超出 f32_disk 256 扇区窗口时对 FAT 扇区做单扇区 RMW，
+ * 并同步所有 FAT 副本，避免按 fat_sectors 整段回写时越界读 f32_disk（128KiB）。 */
+static u8 f32_fat_sec_buf[512];
+static inline u32 f32_fat_get(u32 fat_byte_off, u32 c) {
+    u64 off = (u64)fat_byte_off + (u64)c * 4u;
+    if (off + 4 <= sizeof(f32_disk)) return f32_r32(f32_disk + off) & 0x0FFFFFFFu;
+    u32 sec_lba = (fat_byte_off >> 9) + (c >> 7);
+    if (f32_read_sectors(sec_lba, 1, f32_fat_sec_buf) != 0) return 0x0FFFFFFFu;
+    return f32_r32(f32_fat_sec_buf + ((c & 127u) * 4u)) & 0x0FFFFFFFu;
+}
+static inline int f32_fat_put(u32 fat_byte_off, u32 fat_sectors, u32 fc, u32 c, u32 v) {
+    u64 off = (u64)fat_byte_off + (u64)c * 4u;
+    if (off + 4 <= sizeof(f32_disk)) {
+        f32_disk[off]     = (u8)(v & 0xFFu);
+        f32_disk[off + 1] = (u8)((v >> 8) & 0xFFu);
+        f32_disk[off + 2] = (u8)((v >> 16) & 0xFFu);
+        f32_disk[off + 3] = (u8)((f32_disk[off + 3] & 0xF0u) | ((v >> 24) & 0x0Fu));
+        return 0;
+    }
+    u32 sec_rel = c >> 7;
+    u32 sec_off = (c & 127u) * 4u;
+    if (f32_read_sectors((fat_byte_off >> 9) + sec_rel, 1, f32_fat_sec_buf) != 0) return -1;
+    f32_fat_sec_buf[sec_off]     = (u8)(v & 0xFFu);
+    f32_fat_sec_buf[sec_off + 1] = (u8)((v >> 8) & 0xFFu);
+    f32_fat_sec_buf[sec_off + 2] = (u8)((v >> 16) & 0xFFu);
+    f32_fat_sec_buf[sec_off + 3] = (u8)((f32_fat_sec_buf[sec_off + 3] & 0xF0u) | ((v >> 24) & 0x0Fu));
+    for (u32 f = 0; f < (fc ? fc : 1u); f++) {
+        u32 sec_lba = (fat_byte_off >> 9) + f * fat_sectors + sec_rel;
+        if (f32_write_sectors(sec_lba, 1, f32_fat_sec_buf) != 0) return -1;
+    }
+    return 0;
+}
+
 static inline int f32_bpb_ok_at(u32 abs_lba) {
     u8 sec[512];
     const f32_bpb *bpb;
@@ -236,175 +269,13 @@ static inline int f32_read_root_file(const char *name11, u8 **out_data, u32 *out
 
 /* 写入根目录下指定 8.3 名文件（存在则替换，不存在则新建）。
  * 依赖 f32_disk 已加载 BPB+FAT。返回 0 成功。 */
+static int f32_write_file_in_dir(u32 dir_clus, const char *name11, const u8 *data, u32 size);
+
+/* 写入根目录下指定 8.3 名文件（存在则替换，不存在则新建）。
+ * 复用目录簇 RMW 实现（dir_clus=0 表示根目录），避免旧实现把根目录按
+ * f32_disk + root_lba*512 偏移到 128KiB 缓冲之外导致目录项丢失/越界写。 */
 static inline int f32_write_root_file(const char *name11, const u8 *data, u32 size) {
-    if (f32_disk_load() != 0) return -1;
-    if (!f32_blk_write) return -10;
-    /* 写入前重新加载 BPB+FAT，保证与盘上一致 */
-    if (f32_read_sectors(0, 256, f32_disk) != 0) return -2;
-    const f32_bpb *bpb = (const f32_bpb *)f32_disk;
-    u32 spc = bpb->spc;
-    u32 fat_lba = bpb->rsvd;
-    u32 fat_sectors = bpb->spf;
-    u32 data_lba = bpb->rsvd + (u32)bpb->fc * bpb->spf;
-    u32 fat_byte_off = bpb->rsvd * 512;
-    u32 root_clus = bpb->root_clus;
-    u32 cluster_bytes = spc * 512;
-
-    u32 root_lba = data_lba + (root_clus - 2) * spc;
-    u8 *root_buf = f32_disk + (u64)root_lba * 512;
-    u32 max_entries = cluster_bytes / 32;
-    f32_dirent *dir = (f32_dirent *)root_buf;
-    int free_entry = -1;
-    u32 existing_clus = 0;
-    int found = 0;
-    u32 existing_idx = 0;
-    for (u32 e = 0; e < max_entries; e++) {
-        if (dir[e].name[0] == 0) { if (free_entry < 0) free_entry = (int)e; break; }
-        if ((u8)dir[e].name[0] == 0xE5) { if (free_entry < 0) free_entry = (int)e; continue; }
-        if (dir[e].attr == 0x0F) continue;
-        if (dir[e].attr & 0x08) continue;
-        if (f32_neq11(dir[e].name, name11)) {
-            existing_clus = (u32)f32_r16((const u8*)&dir[e].clow) | ((u32)f32_r16((const u8*)&dir[e].chigh) << 16);
-            found = 1; existing_idx = e;
-            if (free_entry < 0) free_entry = (int)e;
-            break;
-        }
-    }
-
-    u32 bytes_needed = size > 0 ? size : 1;
-    u32 clusters_needed = (bytes_needed + cluster_bytes - 1) / cluster_bytes;
-    u32 first_clus = 0;
-    u32 prev_clus = 0;
-
-    if (found && existing_clus >= 2) {
-        first_clus = existing_clus;
-        u32 cur = existing_clus;
-        u32 count = 0;
-        while (cur >= 2 && cur < 0x0FFFFFF8 && count < clusters_needed) {
-            prev_clus = cur;
-            u32 fo = fat_byte_off + cur * 4;
-            if (fo + 4 > sizeof(f32_disk)) break;
-            cur = f32_r32(f32_disk + fo) & 0x0FFFFFFF;
-            count++;
-        }
-        while (count < clusters_needed) {
-            u32 newc = 0;
-            for (u32 c = 2; c < (fat_sectors * 512) / 4; c++) {
-                u32 fo = fat_byte_off + c * 4;
-                if (fo + 4 > sizeof(f32_disk)) break;
-                if ((f32_r32(f32_disk + fo) & 0x0FFFFFFF) == 0) { newc = c; break; }
-            }
-            if (newc == 0) return -3;
-            u32 pfo = fat_byte_off + prev_clus * 4;
-            if (pfo + 4 <= sizeof(f32_disk)) {
-                f32_disk[pfo] = (u8)(newc & 0xFF);
-                f32_disk[pfo+1] = (u8)((newc >> 8) & 0xFF);
-                f32_disk[pfo+2] = (u8)((newc >> 16) & 0xFF);
-                f32_disk[pfo+3] = (u8)((newc >> 24) & 0x0F);
-            }
-            prev_clus = newc;
-            count++;
-        }
-        if (prev_clus >= 2) {
-            u32 fo = fat_byte_off + prev_clus * 4;
-            if (fo + 4 <= sizeof(f32_disk)) {
-                f32_disk[fo] = 0xF8; f32_disk[fo+1] = 0xFF; f32_disk[fo+2] = 0xFF; f32_disk[fo+3] = 0x0F;
-            }
-        }
-        /* 释放多余旧簇 */
-        u32 next = 0;
-        u32 fo = fat_byte_off + prev_clus * 4;
-        if (fo + 4 <= sizeof(f32_disk)) next = f32_r32(f32_disk + fo) & 0x0FFFFFFF;
-        while (next >= 2 && next < 0x0FFFFFF8) {
-            u32 nfo = fat_byte_off + next * 4;
-            u32 nn = 0;
-            if (nfo + 4 <= sizeof(f32_disk)) nn = f32_r32(f32_disk + nfo) & 0x0FFFFFFF;
-            f32_disk[nfo] = 0; f32_disk[nfo+1] = 0; f32_disk[nfo+2] = 0; f32_disk[nfo+3] = 0;
-            next = nn;
-        }
-    } else {
-        if (free_entry < 0) return -4;
-        for (u32 i = 0; i < clusters_needed; i++) {
-            u32 newc = 0;
-            for (u32 c = 2; c < (fat_sectors * 512) / 4; c++) {
-                u32 fo = fat_byte_off + c * 4;
-                if (fo + 4 > sizeof(f32_disk)) break;
-                if ((f32_r32(f32_disk + fo) & 0x0FFFFFFF) == 0) { newc = c; break; }
-            }
-            if (newc == 0) return -3;
-            if (i == 0) first_clus = newc;
-            if (prev_clus >= 2) {
-                u32 pfo = fat_byte_off + prev_clus * 4;
-                f32_disk[pfo] = (u8)(newc & 0xFF);
-                f32_disk[pfo+1] = (u8)((newc >> 8) & 0xFF);
-                f32_disk[pfo+2] = (u8)((newc >> 16) & 0xFF);
-                f32_disk[pfo+3] = (u8)((newc >> 24) & 0x0F);
-            }
-            prev_clus = newc;
-        }
-        if (prev_clus >= 2) {
-            u32 fo = fat_byte_off + prev_clus * 4;
-            f32_disk[fo] = 0xF8; f32_disk[fo+1] = 0xFF; f32_disk[fo+2] = 0xFF; f32_disk[fo+3] = 0x0F;
-        }
-    }
-
-    /* 写数据到簇 */
-    u32 remaining = size;
-    const u8 *src = data;
-    u32 cur = first_clus;
-    u32 ci = 0;
-    while (cur >= 2 && cur < 0x0FFFFFF8 && ci < clusters_needed) {
-        u32 clba = data_lba + (cur - 2) * spc;
-        u32 chunk = remaining < cluster_bytes ? remaining : cluster_bytes;
-        if ((u64)clba * 512 + cluster_bytes <= 256ULL * 512) {
-            u8 *dst = f32_disk + (u64)clba * 512;
-            for (u32 b = 0; b < chunk; b++) dst[b] = src[b];
-            for (u32 b = chunk; b < cluster_bytes; b++) dst[b] = 0;
-        } else {
-            if (f32_read_sectors(clba, spc, f32_cluster) != 0) return -5;
-            for (u32 b = 0; b < chunk; b++) f32_cluster[b] = src[b];
-            for (u32 b = chunk; b < cluster_bytes; b++) f32_cluster[b] = 0;
-            if (f32_write_sectors(clba, spc, f32_cluster) != 0) return -6;
-        }
-        src += chunk; remaining -= chunk; ci++;
-        u32 fo = fat_byte_off + cur * 4;
-        if (fo + 4 > sizeof(f32_disk)) break;
-        cur = f32_r32(f32_disk + fo) & 0x0FFFFFFF;
-    }
-
-    /* 更新目录项 */
-    u32 entry_idx = found ? existing_idx : (u32)free_entry;
-    f32_dirent *e = &dir[entry_idx];
-    if (!found) {
-        for (int i = 0; i < 11; i++) e->name[i] = name11[i];
-        e->attr = 0x20; e->ntr = 0; e->ctenth = 0; e->ctime = 0; e->cdate = 0; e->adate = 0;
-    }
-    e->chigh = (u16)((first_clus >> 16) & 0xFFFF);
-    e->clow = (u16)(first_clus & 0xFFFF);
-    e->fsize = size;
-
-    /* 回写 FAT（两份）+ 根目录 + 缓冲区内的数据簇 */
-    for (u32 f = 0; f < bpb->fc; f++) {
-        u32 flba = fat_lba + f * fat_sectors;
-        if (f32_write_sectors(flba, fat_sectors, f32_disk + (u64)flba * 512) != 0) return -7;
-    }
-    u32 root_dir_lba = data_lba + (root_clus - 2) * spc;
-    if ((u64)root_dir_lba * 512 + cluster_bytes <= 256ULL * 512) {
-        if (f32_write_sectors(root_dir_lba, spc, f32_disk + (u64)root_dir_lba * 512) != 0) return -8;
-    }
-    cur = first_clus; ci = 0;
-    while (cur >= 2 && cur < 0x0FFFFFF8 && ci < clusters_needed) {
-        u32 clba = data_lba + (cur - 2) * spc;
-        if ((u64)clba * 512 + cluster_bytes <= 256ULL * 512) {
-            if (f32_write_sectors(clba, spc, f32_disk + (u64)clba * 512) != 0) return -9;
-        }
-        u32 fo = fat_byte_off + cur * 4;
-        if (fo + 4 > sizeof(f32_disk)) break;
-        cur = f32_r32(f32_disk + fo) & 0x0FFFFFFF;
-        ci++;
-    }
-    f32_disk_loaded = 0;  /* 下次操作重新加载，避免使用脏缓存 */
-    return 0;
+    return f32_write_file_in_dir(0, name11, data, size);
 }
 
 /* 在指定目录簇中写入文件（存在则替换，不存在则新建）。
@@ -413,7 +284,7 @@ static inline int f32_write_root_file(const char *name11, const u8 *data, u32 si
  *   name11   : 11 字符 8.3 名
  * 返回 0 成功；负值失败（-4 = 目录链无空闲槽，不扩展目录簇链）。
  * 注意：仅 8.3 短名匹配/创建，不生成 LFN 项。 */
-static inline int f32_write_file_in_dir(u32 dir_clus, const char *name11, const u8 *data, u32 size) {
+static int f32_write_file_in_dir(u32 dir_clus, const char *name11, const u8 *data, u32 size) {
     if (f32_disk_load() != 0) return -1;
     if (!f32_blk_write) return -10;
     /* 写入前重新加载 BPB+FAT，保证与盘上一致 */
@@ -464,9 +335,7 @@ static inline int f32_write_file_in_dir(u32 dir_clus, const char *name11, const 
             }
         }
         if (found) break;
-        u32 fo = fat_byte_off + dclus * 4;
-        if (fo + 4 > sizeof(f32_disk)) break;
-        dclus = f32_r32(f32_disk + fo) & 0x0FFFFFFF;
+        dclus = f32_fat_get(fat_byte_off, dclus);
     }
 scan_done:
     ;  /* C89: 标签后必须是语句 */
@@ -482,44 +351,27 @@ scan_done:
         u32 count = 0;
         while (cur >= 2 && cur < 0x0FFFFFF8 && count < clusters_needed) {
             prev_clus = cur;
-            u32 fo = fat_byte_off + cur * 4;
-            if (fo + 4 > sizeof(f32_disk)) break;
-            cur = f32_r32(f32_disk + fo) & 0x0FFFFFFF;
+            cur = f32_fat_get(fat_byte_off, cur);
             count++;
         }
         while (count < clusters_needed) {
             u32 newc = 0;
             for (u32 c = 2; c < (fat_sectors * 512) / 4; c++) {
-                u32 fo = fat_byte_off + c * 4;
-                if (fo + 4 > sizeof(f32_disk)) break;
-                if ((f32_r32(f32_disk + fo) & 0x0FFFFFFF) == 0) { newc = c; break; }
+                if (f32_fat_get(fat_byte_off, c) == 0) { newc = c; break; }
             }
             if (newc == 0) return -3;
-            u32 pfo = fat_byte_off + prev_clus * 4;
-            if (pfo + 4 <= sizeof(f32_disk)) {
-                f32_disk[pfo] = (u8)(newc & 0xFF);
-                f32_disk[pfo+1] = (u8)((newc >> 8) & 0xFF);
-                f32_disk[pfo+2] = (u8)((newc >> 16) & 0xFF);
-                f32_disk[pfo+3] = (u8)((newc >> 24) & 0x0F);
-            }
+            if (f32_fat_put(fat_byte_off, fat_sectors, bpb->fc, prev_clus, newc) != 0) return -13;
             prev_clus = newc;
             count++;
         }
         if (prev_clus >= 2) {
-            u32 fo = fat_byte_off + prev_clus * 4;
-            if (fo + 4 <= sizeof(f32_disk)) {
-                f32_disk[fo] = 0xF8; f32_disk[fo+1] = 0xFF; f32_disk[fo+2] = 0xFF; f32_disk[fo+3] = 0x0F;
-            }
+            if (f32_fat_put(fat_byte_off, fat_sectors, bpb->fc, prev_clus, 0x0FFFFFF8u) != 0) return -13;
         }
         /* 释放多余旧簇 */
-        u32 next = 0;
-        u32 fo = fat_byte_off + prev_clus * 4;
-        if (fo + 4 <= sizeof(f32_disk)) next = f32_r32(f32_disk + fo) & 0x0FFFFFFF;
+        u32 next = f32_fat_get(fat_byte_off, prev_clus);
         while (next >= 2 && next < 0x0FFFFFF8) {
-            u32 nfo = fat_byte_off + next * 4;
-            u32 nn = 0;
-            if (nfo + 4 <= sizeof(f32_disk)) nn = f32_r32(f32_disk + nfo) & 0x0FFFFFFF;
-            f32_disk[nfo] = 0; f32_disk[nfo+1] = 0; f32_disk[nfo+2] = 0; f32_disk[nfo+3] = 0;
+            u32 nn = f32_fat_get(fat_byte_off, next);
+            if (f32_fat_put(fat_byte_off, fat_sectors, bpb->fc, next, 0) != 0) return -13;
             next = nn;
         }
     } else {
@@ -527,24 +379,17 @@ scan_done:
         for (u32 i = 0; i < clusters_needed; i++) {
             u32 newc = 0;
             for (u32 c = 2; c < (fat_sectors * 512) / 4; c++) {
-                u32 fo = fat_byte_off + c * 4;
-                if (fo + 4 > sizeof(f32_disk)) break;
-                if ((f32_r32(f32_disk + fo) & 0x0FFFFFFF) == 0) { newc = c; break; }
+                if (f32_fat_get(fat_byte_off, c) == 0) { newc = c; break; }
             }
             if (newc == 0) return -3;
             if (i == 0) first_clus = newc;
             if (prev_clus >= 2) {
-                u32 pfo = fat_byte_off + prev_clus * 4;
-                f32_disk[pfo] = (u8)(newc & 0xFF);
-                f32_disk[pfo+1] = (u8)((newc >> 8) & 0xFF);
-                f32_disk[pfo+2] = (u8)((newc >> 16) & 0xFF);
-                f32_disk[pfo+3] = (u8)((newc >> 24) & 0x0F);
+                if (f32_fat_put(fat_byte_off, fat_sectors, bpb->fc, prev_clus, newc) != 0) return -13;
             }
             prev_clus = newc;
         }
         if (prev_clus >= 2) {
-            u32 fo = fat_byte_off + prev_clus * 4;
-            f32_disk[fo] = 0xF8; f32_disk[fo+1] = 0xFF; f32_disk[fo+2] = 0xFF; f32_disk[fo+3] = 0x0F;
+            if (f32_fat_put(fat_byte_off, fat_sectors, bpb->fc, prev_clus, 0x0FFFFFF8u) != 0) return -13;
         }
     }
 
@@ -567,9 +412,7 @@ scan_done:
             if (f32_write_sectors(clba, spc, f32_cluster) != 0) return -6;
         }
         src += chunk; remaining -= chunk; ci++;
-        u32 fo = fat_byte_off + cur * 4;
-        if (fo + 4 > sizeof(f32_disk)) break;
-        cur = f32_r32(f32_disk + fo) & 0x0FFFFFFF;
+        cur = f32_fat_get(fat_byte_off, cur);
     }
 
     /* 更新目录项（所在簇可能不在窗口内，需 RMW） */
@@ -593,10 +436,14 @@ scan_done:
     e->clow = (u16)(first_clus & 0xFFFF);
     e->fsize = size;
 
-    /* 回写 FAT（两份）+ 目录项簇 + 窗口内数据簇 */
-    for (u32 f = 0; f < bpb->fc; f++) {
+    /* 回写 FAT 窗口内扇区（超出 256 扇区窗口的表项已由 f32_fat_put 直接 RMW 落盘并同步副本） */
+    u32 win_fat_end = (fat_lba + fat_sectors < 256u) ? (fat_lba + fat_sectors) : 256u;
+    u32 win_fat_cnt = (fat_lba < win_fat_end) ? (win_fat_end - fat_lba) : 0u;
+    for (u32 f = 0; f < (bpb->fc ? bpb->fc : 1u); f++) {
         u32 flba = fat_lba + f * fat_sectors;
-        if (f32_write_sectors(flba, fat_sectors, f32_disk + (u64)flba * 512) != 0) return -7;
+        if (win_fat_cnt > 0) {
+            if (f32_write_sectors(flba, win_fat_cnt, f32_disk + (u64)fat_lba * 512) != 0) return -7;
+        }
     }
     if (ebuf_windowed) {
         if (f32_write_sectors(elba, spc, f32_disk + (u64)elba * 512) != 0) return -8;
@@ -609,9 +456,7 @@ scan_done:
         if ((u64)clba * 512 + cluster_bytes <= 256ULL * 512) {
             if (f32_write_sectors(clba, spc, f32_disk + (u64)clba * 512) != 0) return -9;
         }
-        u32 fo = fat_byte_off + cur * 4;
-        if (fo + 4 > sizeof(f32_disk)) break;
-        cur = f32_r32(f32_disk + fo) & 0x0FFFFFFF;
+        cur = f32_fat_get(fat_byte_off, cur);
         ci++;
     }
     f32_disk_loaded = 0;  /* 下次操作重新加载，避免使用脏缓存 */
@@ -649,8 +494,8 @@ static inline int f32_delete_root_file(const char *name11) {
     /* 释放簇链 */
     u32 cur = (u32)f32_r16((const u8*)&dir[found_idx].clow) | ((u32)f32_r16((const u8*)&dir[found_idx].chigh) << 16);
     while (cur >= 2 && cur < 0x0FFFFFF8) {
-        u32 fo = fat_byte_off + cur * 4;
         u32 next = 0;
+        u32 fo = fat_byte_off + cur * 4;
         if (fo + 4 <= sizeof(f32_disk)) next = f32_r32(f32_disk + fo) & 0x0FFFFFFF;
         f32_disk[fo] = 0; f32_disk[fo+1] = 0; f32_disk[fo+2] = 0; f32_disk[fo+3] = 0;
         cur = next;

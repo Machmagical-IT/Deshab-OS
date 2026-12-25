@@ -6,8 +6,8 @@
  *
  * 交互状态机（g_voxel3d_captured）：
  *   FREE      （默认）：光标可见并 clamp 在 3D 画面内，移动不转视角；
- *                      双击底栏槽=打开应用，长按=固定到常驻区，单击=拾取/放置，
- *                      点击墙角开关=切 2D，点击 3D 空白=吸附转视角
+ *                      单击 hotbar 槽=选中，双击=打开应用，右键槽=原版按钮菜单（改名/换绑），
+ *                      点击 3D 空白（非长按）=进入 CAPTURED，点击墙角开关=切 2D
  *   CAPTURED  （点击桌面后）：光标隐藏锁中心，移动转视角，Esc/Ctrl+Alt+F1→FREE
  *   打开应用后自动释放鼠标（FREE）
  *
@@ -40,7 +40,7 @@ static u32 g_vx_buf[VX_RW * VX_RH];
 /* 展示框表 */
 static voxel_frame g_frames[VX_MAX_FRAMES];
 static int g_frame_count = 0;
-/* 材质包是否成功加载（失败时回退程序化贴图） */
+/* 原版材质包是否成功加载（3D UI 严格依赖官方贴图，失败由 init 报错终止，绝不自绘冒充） */
 static int g_mcp_ok = 0;
 /* 程序化回退贴图（仅 MCPACK.BIN 缺失时使用），0xFFRRGGBB */
 static u32 g_fb_tex[14][VX_TEX_SIZE * VX_TEX_SIZE];
@@ -51,32 +51,39 @@ static int cam_yaw = 0;       /* 0..1023，对应 g_vx_sin 表 */
 static int cam_pitch = 0;     /* 屏幕行偏移，-64..64 */
 static const int g_pitch_v_unit = 512;  /* 每 1 行 pitch 对应的 v 增量 */
 
-/* 合并底栏（物品栏 9 格 + 长按固定常驻区）：值为 g_apps 下标，-1=空 */
+/* 3D 原版快捷栏 9 槽（1-9 数字键选择；双击打开） */
 static int g_hotbar[VX_MAX_HOTBAR];
-static int g_pinned[VX_MAX_PINNED];
-static int g_hotbar_sel = 0;    /* 当前选中槽（1-9） */
-static int g_held_app = -1;     /* 手上拿着的应用（-1=空手） */
+static int g_pinned[VX_MAX_PINNED];/* 仅读写旧 VOXEL3DB.CNF 第二行兼容，不绘制常驻区 */
+static int g_hotbar_sel = 0;
+static int g_held_app = -1;        /* 当前选中槽应用（与 g_hotbar_sel 同步） */
 
 /* 光标（全分辨率 GOP 坐标，FREE 态 clamp 在 [0,fw)×[0,fh)） */
 static int vx_mouse_x = 0, vx_mouse_y = 0;
 static int vx_cursor_init = 0;
 
-/* 准星命中目标（CAPTURED 态射线拾取结果） */
-static int g_target_frame = -1;   /* → g_frames 下标 */
-static int g_target_app = -1;     /* → g_apps 下标 */
-static int g_target_switch = 0;   /* 准星指向墙角开关 */
+/* 准星命中目标 */
+static int g_target_frame = -1;
+static int g_target_app = -1;
+static int g_target_switch = 0;
 
-/* 手势判定 */
-#define VX_GEST_LONG_MS   600     /* 长按固定阈值 */
-#define VX_GEST_DBL_MS    350     /* 双击阈值 */
-#define VX_GEST_MOVE_PX   8       /* 长按允许的最大位移 */
-static int g_press_active = 0;    /* 左键是否处于按下待判定 */
-static int g_press_slot = -1;     /* 按下的底栏物品槽 */
-static int g_press_pin = -1;      /* 按下的常驻区槽 */
+/* 鼠标跨帧按键状态（修每帧 old_btn=0）与左键手势 */
+#define VX_GEST_DBL_MS   350
+static int g_prev_lbtn = 0, g_prev_rbtn = 0;
+static int g_shift_down = 0;
+static int g_press_active = 0;
+static int g_press_slot = -1;
 static int g_press_mx = 0, g_press_my = 0;
 static u64 g_press_tsc = 0;
 static int g_last_slot = -1;
 static u64 g_last_slot_tsc = 0;
+
+/* 原版按钮右键菜单 + 顶栏内联重命名（全整数） */
+static int g_menu_open = 0, g_menu_slot = -1;
+static int g_menu_x = 0, g_menu_y = 0, g_menu_hover = -1;
+static int g_rename_active = 0, g_rename_slot = -1;
+static char g_rename_buf[64];
+static int g_rename_len = 0;
+static char g_app_alias[MAX_APPS][64];
 
 /* 移动键按住位 */
 #define MK_FWD  1
@@ -99,7 +106,7 @@ static int g_turn_acc = 0;                 /* 亚像素转向累加（1/32 表�
  *  小工具（纯整数，统一 0xFFRRGGBB）
  * ============================================================ */
 static u32 vx_hash(int x, int y, int seed) {
-    u32 h = (u32)(x * 374761393 + y * 668265263 + seed * 1442695041);
+    u32 h = (u32)x * 374761393u + (u32)y * 668265263u + (u32)seed * 1442695041u;
     h = (h ^ (h >> 13)) * 1274126177u;
     return h ^ (h >> 16);
 }
@@ -158,7 +165,7 @@ static void vx_build_textures(void) {
         g_face_tex[VX_STONE_BRICK][f] = MCP_STONE_BRICK;
         g_face_tex[VX_GLASS][f]       = MCP_GLASS;
         g_face_tex[VX_BOOKSHELF][f]   = MCP_BOOKSHELF;
-        g_face_tex[VX_CRAFTING][f]    = (f == 2) ? MCP_CRAFTING_TOP : (f == 3) ? MCP_OAK_PLANK : MCP_OAK_LOG_SIDE;
+        g_face_tex[VX_CRAFTING][f]    = (f == 2) ? MCP_CRAFTING_TOP : (f == 3) ? MCP_OAK_PLANK : MCP_CRAFTING_SIDE;
         g_face_tex[VX_WOOL_RED][f]    = MCP_RED_WOOL;
         g_face_tex[VX_WOOL_BLUE][f]   = MCP_BLUE_WOOL;
         g_face_tex[VX_SWITCH][f]      = MCP_UI_SWITCH;
@@ -302,10 +309,17 @@ static void vx_save_frames(void) {
         voxel_frame *f = &g_frames[i];
         if (!f->used) continue;
         int v[5] = { f->bx, f->by, f->bz, f->face, f->app_id };
-        for (int k = 0; k < 5; k++) p += u32dec((u32)v[k], buf + p);
+        for (int k = 0; k < 5; k++) {
+            if (k) buf[p++] = ' ';
+            p += u32dec((u32)v[k], buf + p);
+        }
         if (p < 1000) { buf[p++] = '\n'; buf[p] = 0; }
     }
-    if (p > 0) (void)f32_write_root_file_w("VOXEL3D.CNF", (const u8 *)buf, (u32)p);
+    if (p > 0) {
+        char n11[11];
+        if (f32_name_to_83_w("VOXEL3D.CNF", n11) == 0)
+            (void)f32_write_root_file_w(n11, (const u8 *)buf, (u32)p);
+    }
 }
 
 static void vx_load_bar(void) {
@@ -336,13 +350,23 @@ static void vx_load_bar(void) {
 static void vx_save_bar(void) {
     char buf[256];
     int p = 0;
-    for (int i = 0; i < VX_MAX_HOTBAR; i++)
+    for (int i = 0; i < VX_MAX_HOTBAR; i++) {
+        if (i) buf[p++] = ' ';
         p += u32dec((u32)(g_hotbar[i] < 0 ? 255 : g_hotbar[i]), buf + p);
+    }
     if (p < 250) buf[p++] = '\n';
-    for (int i = 0; i < VX_MAX_PINNED; i++)
+    for (int i = 0; i < VX_MAX_PINNED; i++) {
+        if (i) buf[p++] = ' ';
         p += u32dec((u32)(g_pinned[i] < 0 ? 255 : g_pinned[i]), buf + p);
+    }
     if (p < 250) buf[p++] = '\n';
-    if (p > 0) (void)f32_write_root_file_w("VOXEL3DB.CNF", (const u8 *)buf, (u32)p);
+    if (p > 0) {
+        char n11[11];
+        if (f32_name_to_83_w("VOXEL3DB.CNF", n11) == 0) {
+            int rc = f32_write_root_file_w(n11, (const u8 *)buf, (u32)p);
+            if (rc != 0) slog_num("[voxel3d] save bar failed rc=", (u64)(u32)rc);
+        }
+    }
 }
 
 static int vx_frame_at(int bx, int by, int bz, int face) {
@@ -481,8 +505,16 @@ static u32 vx_sample(const vx_hit *h, int *is_frame) {
     if (fi >= 0) {
         int app = g_frames[fi].app_id;
         if (app >= 0) {
-            u32 c = (fi == g_target_frame) ? vx_shade(vx_app_icon_px(app, h->tu, h->tv), 320)
-                                           : vx_app_icon_px(app, h->tu, h->tv);
+            u32 bg = vx_tex_px(g_face_tex[blk][h->face], h->tu, h->tv);
+            u32 c = vx_app_icon_px(app, h->tu, h->tv);
+            u32 a = (c >> 24) & 0xFFu;
+            if (a < 255u) {
+                u32 ia = 255u - a;
+                u32 r = (((c >> 16) & 0xFFu) * a + ((bg >> 16) & 0xFFu) * ia) / 255u;
+                u32 g = (((c >> 8) & 0xFFu) * a + ((bg >> 8) & 0xFFu) * ia) / 255u;
+                u32 b = ((c & 0xFFu) * a + (bg & 0xFFu) * ia) / 255u;
+                c = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
             *is_frame = 1;
             return vx_shade(c, sh);
         }
@@ -495,52 +527,42 @@ static u32 vx_sample(const vx_hit *h, int *is_frame) {
 /* ============================================================
  *  布局常量：合并底栏（全分辨率 GOP 坐标）
  * ============================================================ */
-#define VX_BAR_H      60       /* 底栏高度 */
-#define VX_SLOT       44       /* 物品栏槽边长 */
-#define VX_GAP        6        /* 槽间距 */
-#define VX_PIN_SZ     36       /* 常驻区槽边长 */
-#define VX_PIN_GAP    6
+/* 原版 1.20.1 HUD：GUI Scale=2（整数倍最近邻，比例与官方一致） */
+#define VX_HUD_SCALE       2
+#define VX_TOP_H           MCP_SPR_BUTTON_H
+#define VX_MENU_W          MCP_SPR_BUTTON_W
+#define VX_MENU_BTN_PITCH  24
+#define VX_MENU_COUNT      3
+#define VX_MENU_H          (VX_MENU_COUNT * MCP_SPR_BUTTON_H + (VX_MENU_COUNT - 1) * 4)
 
-static int vx_bar_y(void) { return (int)g_fb_h - VX_BAR_H; }
-static int vx_pin_x0(void) { return 12; }
-
-/* 物品栏 9 格起始 X（居中偏右，常驻区在左） */
-static int vx_hot_x0(void) {
-    int total = VX_MAX_HOTBAR * (VX_SLOT + VX_GAP) - VX_GAP;
-    return (int)g_fb_w - total - 16;
-}
-static int vx_hot_y0(void) { return vx_bar_y() + (VX_BAR_H - VX_SLOT) / 2; }
-static int vx_pin_y0(void) { return vx_bar_y() + (VX_BAR_H - VX_PIN_SZ) / 2; }
+static int vx_hot_w(void) { return MCP_SPR_HOTBAR_W * VX_HUD_SCALE; }
+static int vx_hot_h(void) { return MCP_SPR_HOTBAR_H * VX_HUD_SCALE; }
+static int vx_hot_x0(void) { return ((int)g_fb_w - vx_hot_w()) / 2; }
+static int vx_bar_y(void) { return (int)g_fb_h - vx_hot_h(); } /* 原版贴屏幕底边 */
+static int vx_slot_x(int i) { return vx_hot_x0() + i * 20 * VX_HUD_SCALE; }
 
 static int vx_slot_hit(int mx, int my) {
-    int hy = vx_hot_y0();
-    if (my < hy || my >= hy + VX_SLOT) return -1;
-    int hx = vx_hot_x0();
+    int by = vx_bar_y();
+    if (my < by || my >= by + vx_hot_h()) return -1;
     for (int i = 0; i < VX_MAX_HOTBAR; i++) {
-        int x = hx + i * (VX_SLOT + VX_GAP);
-        if (mx >= x && mx < x + VX_SLOT) return i;
+        int x = vx_slot_x(i);
+        if (mx >= x && mx < x + 20 * VX_HUD_SCALE) return i;
     }
     return -1;
 }
 
-static int vx_pin_hit(int mx, int my) {
-    int py = vx_pin_y0();
-    if (my < py || my >= py + VX_PIN_SZ) return -1;
-    int px = vx_pin_x0();
-    for (int i = 0; i < VX_MAX_PINNED; i++) {
-        int x = px + i * (VX_PIN_SZ + VX_PIN_GAP);
-        if (mx >= x && mx < x + VX_PIN_SZ) return i;
-    }
-    return -1;
+static void vx_top_rect(int *x, int *y, int *w, int *h) {
+    int wv = (int)g_fb_w - 32;
+    if (wv > 560) wv = 560;
+    if (wv < 240) wv = (int)g_fb_w - 8;
+    *w = wv; *h = VX_TOP_H;
+    *x = ((int)g_fb_w - wv) / 2;
+    *y = 6;
 }
 
 /* ============================================================
  *  渲染：3D 场景 + MC 材质底栏 + 光标 + 墙角开关提示
  * ============================================================ */
-static void vx_draw_rect(du_context *ctx, int x, int y, int w, int h, u32 c) {
-    du_fill_rect(ctx, x, y, w, h, c);
-}
-
 static void vx_render_3d(void) {
     for (int sy = 0; sy < VX_RH; sy++) {
         for (int sx = 0; sx < VX_RW; sx++) {
@@ -555,38 +577,82 @@ static void vx_render_3d(void) {
             g_vx_buf[sy * VX_RW + sx] = c;
         }
     }
-    /* 最近邻放大到 GOP framebuffer */
+    /* 最近邻全屏映射到 GOP framebuffer：覆盖全部 fw*fh 像素（旧版整数 5x 居中
+     * 在 1280x800 上下各留 40px 未写，导致 sprite 缓冲里的 2D Dock/顶栏透出）。 */
     int fw = (int)g_fb_w, fh = (int)g_fb_h;
     if (fw < VX_RW || fh < VX_RH) desktop_fatal("V3D-E01 FB TOO SMALL");
-    int scaleX = fw / VX_RW, scaleY = fh / VX_RH;
-    int ox = (fw - scaleX * VX_RW) / 2;
-    int oy = (fh - scaleY * VX_RH) / 2;
+    static int gx0[VX_RW + 1];
+    for (int i = 0; i <= VX_RW; i++) gx0[i] = i * fw / VX_RW;
+    gx0[VX_RW] = fw;
     u8 *base = (u8 *)g_fb.fb;
-    for (int y = 0; y < VX_RH; y++) {
-        u32 *row = (u32 *)(base + (u64)(oy + y * scaleY) * g_fb.pitch);
+    for (int y = 0; y < fh; y++) {
+        int sy = y * VX_RH / fh;
+        const u32 *srow = &g_vx_buf[sy * VX_RW];
+        u32 *drow = (u32 *)(base + (u64)y * g_fb.pitch);
         for (int x = 0; x < VX_RW; x++) {
-            u32 c = g_vx_buf[y * VX_RW + x];
-            int px = ox + x * scaleX;
-            for (int k = 0; k < scaleX; k++) row[px + k] = c;
-        }
-        for (int r = 1; r < scaleY; r++) {
-            u32 *dst = (u32 *)(base + (u64)(oy + y * scaleY + r) * g_fb.pitch);
-            for (int p = 0; p < scaleX * VX_RW; p++) dst[ox + p] = row[ox + p];
+            u32 c = srow[x];
+            for (int px = gx0[x]; px < gx0[x + 1]; px++) drow[px] = c;
         }
     }
 }
 
-/* 画放大版 16x16 应用图标到全分辨率 fb（mcpack / 回退） */
-static void vx_blit_icon(du_context *ctx, int app_id, int x, int y, int sz) {
-    if (app_id < 0) return;
-    int s = sz / 16;
-    if (s < 1) s = 1;
-    for (int j = 0; j < 16; j++) {
-        for (int i = 0; i < 16; i++) {
-            u32 c = vx_app_icon_px(app_id, i, j);
-            du_fill_rect(ctx, x + i * s, y + j * s, s, s, c);
-        }
+/* MC 原版文字阴影：1px 深色偏移 + 原色前景（zh_draw_string 自带透明 alpha 混合） */
+static void vx_draw_mc_text(du_context *ctx, const char *str, int x, int y, u32 col) {
+    if (!str || !*str) return;
+    u32 r4 = ((col >> 16) & 0xFFu) >> 2;
+    u32 g4 = ((col >> 8) & 0xFFu) >> 2;
+    u32 b4 = (col & 0xFFu) >> 2;
+    u32 sh = 0xFF000000u | (r4 << 16) | (g4 << 8) | b4;
+    zh_draw_string(ctx, str, x + 1, y + 1, sh, 0);
+    zh_draw_string(ctx, str, x, y, col, 0);
+}
+
+static void vx_draw_mc_centered(du_context *ctx, const char *str, int x, int y, int w, u32 col) {
+    int tw = zh_string_width(str, 0);
+    int tx = x + (w - tw) / 2;
+    if (tx < x + 4) tx = x + 4;
+    vx_draw_mc_text(ctx, str, tx, y, col);
+}
+
+static const char *vx_app_name(int app) {
+    if (app >= 0 && app < g_app_count && app < MAX_APPS) {
+        if (g_apps[app].display_name && g_apps[app].display_name[0]) return g_apps[app].display_name;
+        if (g_apps[app].name) return g_apps[app].name;
     }
+    return "";
+}
+
+static void vx_str_copy(char *dst, const char *src, int cap) {
+    int i = 0;
+    if (cap <= 0) return;
+    if (src) while (src[i] && i < cap - 1) { dst[i] = src[i]; i++; }
+    dst[i] = 0;
+}
+
+static int vx_str_len(const char *s) {
+    int n = 0;
+    while (s && s[n]) n++;
+    return n;
+}
+
+static int vx_next_bind_app(int cur) {
+    if (g_app_count <= 1) return cur;
+    int next = (cur + 1) % g_app_count;
+    return (next == cur) ? 0 : next;
+}
+
+static void vx_menu_label(int idx, char *buf, int cap) {
+    if (idx == 0) { vx_str_copy(buf, "重命名", cap); return; }
+    if (idx == 2) { vx_str_copy(buf, "取消", cap); return; }
+    /* idx == 1：直接显示将换绑到的目标应用名 */
+    char tmp[64];
+    vx_str_copy(tmp, "换绑:", cap);
+    int p = vx_str_len(tmp);
+    int next = vx_next_bind_app((g_menu_slot >= 0 && g_hotbar[g_menu_slot] >= 0) ? g_hotbar[g_menu_slot] : -1);
+    const char *nm = vx_app_name(next);
+    for (int i = 0; nm[i] && p < cap - 1; i++) tmp[p++] = nm[i];
+    tmp[p] = 0;
+    vx_str_copy(buf, tmp, cap);
 }
 
 /* 画 MC 风格像素光标（白芯黑描边箭头） */
@@ -616,99 +682,84 @@ static void vx_draw_cursor(int mx, int my) {
 }
 
 static void vx_render_hud(void) {
-    int fw = (int)g_fb_w, fh = (int)g_fb_h;
-    int cx = fw / 2, cy = fh / 2;
-    int bar_y = vx_bar_y();
+    int cx = (int)g_fb_w / 2, cy = (int)g_fb_h / 2;
+    int bx = vx_hot_x0(), by = vx_bar_y();
 
-    /* 合并底栏：MC 快捷栏底纹平铺 + 上沿一圈高光凹槽 */
-    if (g_mcp_ok) mcpack_tile_fill(&g_fb, MCP_UI_HOTBAR, 0, bar_y, fw, VX_BAR_H, 2);
-    else vx_draw_rect(&g_fb, 0, bar_y, fw, VX_BAR_H, 0xFF2A2E38u);
-    vx_draw_rect(&g_fb, 0, bar_y, fw, 3, 0xFF101218u);
-    vx_draw_rect(&g_fb, 0, bar_y + 3, fw, 2, 0xFF6A6E78u);
-
-    /* 常驻区（长按固定）：最多 VX_MAX_PINNED 个 */
-    int px0 = vx_pin_x0(), py0 = vx_pin_y0();
-    for (int i = 0; i < VX_MAX_PINNED; i++) {
-        int x = px0 + i * (VX_PIN_SZ + VX_PIN_GAP);
-        u32 border = (g_pinned[i] >= 0) ? 0xFFB8944Cu : 0xFF40444Eu;
-        vx_draw_rect(&g_fb, x - 2, py0 - 2, VX_PIN_SZ + 4, VX_PIN_SZ + 4, border);
-        vx_draw_rect(&g_fb, x, py0, VX_PIN_SZ, VX_PIN_SZ, 0xFF1E222Cu);
-        if (g_pinned[i] >= 0 && g_pinned[i] < g_app_count)
-            vx_blit_icon(&g_fb, g_pinned[i], x + 2, py0 + 2, VX_PIN_SZ - 4);
-    }
-    /* 常驻区与物品栏分隔线 */
-    int sep = vx_hot_x0() - 14;
-    vx_draw_rect(&g_fb, sep, bar_y + 8, 2, VX_BAR_H - 16, 0xFF101218u);
-    vx_draw_rect(&g_fb, sep + 2, bar_y + 8, 1, VX_BAR_H - 16, 0xFF6A6E78u);
-
-    /* 物品栏 9 格（1-9 数字键） */
-    int hx = vx_hot_x0(), hy = vx_hot_y0();
-    for (int i = 0; i < VX_MAX_HOTBAR; i++) {
-        int x = hx + i * (VX_SLOT + VX_GAP);
-        /* MC 选中框：白色高亮 4px */
-        u32 border = (i == g_hotbar_sel) ? 0xFFFFFFFFu : 0xFF3C404Au;
-        int bw = (i == g_hotbar_sel) ? 4 : 2;
-        vx_draw_rect(&g_fb, x - bw, hy - bw, VX_SLOT + bw * 2, VX_SLOT + bw * 2, border);
-        if (g_mcp_ok) {
-            int tile = (i == g_hotbar_sel) ? MCP_UI_SLOT_SEL : MCP_UI_SLOT;
-            mcpack_blit(&g_fb, tile, x, hy, VX_SLOT);
-        } else {
-            vx_draw_rect(&g_fb, x, hy, VX_SLOT, VX_SLOT, 0xFF2A3040u);
+    /* 1. 原版快捷栏：182x22 底图 + 9 个官方 16x16 物品 + 24x24 选中框 */
+    if (g_mcp_ok) {
+        mcpack_blit_sprite(&g_fb, MCP_UI_SPR_HOTBAR, bx, by, VX_HUD_SCALE);
+        for (int i = 0; i < VX_MAX_HOTBAR; i++) {
+            int app = g_hotbar[i];
+            if (app >= 0 && app < g_app_count)
+                mcpack_blit_tile(&g_fb, MCP_ITEM_0 + (app & 31),
+                                 bx + (3 + i * 20) * VX_HUD_SCALE,
+                                 by + 3 * VX_HUD_SCALE, VX_HUD_SCALE);
         }
-        if (g_hotbar[i] >= 0 && g_hotbar[i] < g_app_count)
-            vx_blit_icon(&g_fb, g_hotbar[i], x + 4, hy + 4, VX_SLOT - 8);
-        char num[2] = { (char)('1' + i), 0 };
-        du_draw_string(&g_fb, num, x + 3, hy + VX_SLOT - 12, 0xFFFFFFFFu, 0xAA000000u, DU_ASCII_STEP);
+        int sel = g_hotbar_sel < 0 ? 0 : (g_hotbar_sel >= VX_MAX_HOTBAR ? VX_MAX_HOTBAR - 1 : g_hotbar_sel);
+        mcpack_blit_sprite(&g_fb, MCP_UI_SPR_HOTBAR_SEL,
+                           bx + (sel * 20 - 1) * VX_HUD_SCALE,
+                           by - 1 * VX_HUD_SCALE, VX_HUD_SCALE);
+        if (g_voxel3d_captured == VX_PTR_CAPTURED)
+            mcpack_blit_sprite(&g_fb, MCP_UI_SPR_CROSSHAIR,
+                               cx - 7 * VX_HUD_SCALE, cy - 7 * VX_HUD_SCALE, VX_HUD_SCALE);
     }
 
-    /* CAPTURED 态：中心十字准星 + 命中展示框应用名 */
-    if (g_voxel3d_captured == VX_PTR_CAPTURED) {
-        for (int d = -10; d <= 10; d++) {
-            du_pixel(&g_fb, cx + d, cy - 1, 0xFF000000u);
-            du_pixel(&g_fb, cx + d, cy + 1, 0xFF000000u);
-            du_pixel(&g_fb, cx - 1, cy + d, 0xFF000000u);
-            du_pixel(&g_fb, cx + 1, cy + d, 0xFF000000u);
+    /* 2. 唯一允许的非原版元素：顶部新增栏（承载当前应用名与重命名输入） */
+    int tx, ty, tw, th;
+    vx_top_rect(&tx, &ty, &tw, &th);
+    if (g_mcp_ok) mcpack_blit_button(&g_fb, 0, tx, ty, tw, th);
+    char label[128];
+    int lp = 0;
+    if (g_rename_active) {
+        const char *pre = "重命名(Enter/Esc): ";
+        for (int i = 0; pre[i] && lp < 60; i++) label[lp++] = pre[i];
+        for (int i = 0; g_rename_buf[i] && lp < 110; i++) label[lp++] = g_rename_buf[i];
+        label[lp++] = '_';
+        label[lp] = 0;
+        vx_draw_mc_centered(&g_fb, label, tx, ty + 2, tw, 0xFFFFFFFFu);
+    } else {
+        const char *pre = "当前应用: ";
+        int disp_app = -1;
+        if (g_voxel3d_captured == VX_PTR_FREE) {
+            int hs = vx_slot_hit(vx_mouse_x, vx_mouse_y);
+            if (hs >= 0 && g_hotbar[hs] >= 0) disp_app = g_hotbar[hs];
+        } else if (g_target_app >= 0) {
+            disp_app = g_target_app;
         }
-        for (int d = -9; d <= 9; d++) {
-            du_pixel(&g_fb, cx + d, cy, 0xFFFFFFFFu);
-            du_pixel(&g_fb, cx, cy + d, 0xFFFFFFFFu);
-        }
-        if (g_target_frame >= 0 && g_target_app >= 0 && g_target_app < g_app_count) {
-            const char *label = g_apps[g_target_app].display_name;
-            if (!label) label = g_apps[g_target_app].name;
-            int tw = zh_string_width(label, 0);
-            int bx = cx - tw / 2 - 10, by = cy + 22;
-            vx_draw_rect(&g_fb, bx, by, tw + 20, 26, 0xD0181C24u);
-            zh_draw_string(&g_fb, label, bx + 10, by + 4, 0xFFFFFFFFu, 0);
+        if (disp_app < 0 && g_hotbar_sel >= 0 && g_hotbar_sel < VX_MAX_HOTBAR)
+            disp_app = g_hotbar[g_hotbar_sel];
+        const char *nm = vx_app_name(disp_app);
+        int tw_px = zh_string_width(pre, 0) + zh_string_width(nm, 0);
+        if (tw_px > tw - 16) nm = "";
+        for (int i = 0; pre[i] && lp < 40; i++) label[lp++] = pre[i];
+        for (int i = 0; nm[i] && lp < 120; i++) label[lp++] = nm[i];
+        label[lp] = 0;
+        vx_draw_mc_centered(&g_fb, label, tx, ty + 2, tw, 0xFFFFFFFFu);
+    }
+
+    /* 3. 右键菜单：MC 原版 200x20 按钮（同 MC 暂停菜单叠放方式），无自绘背景框 */
+    if (g_menu_open) {
+        for (int i = 0; i < VX_MENU_COUNT; i++) {
+            char mlabel[64];
+            vx_menu_label(i, mlabel, (int)sizeof(mlabel));
+            int bx0 = g_menu_x, by0 = g_menu_y + i * VX_MENU_BTN_PITCH;
+            int hov = (i == g_menu_hover);
+            if (g_mcp_ok) mcpack_blit_button(&g_fb, hov, bx0, by0, VX_MENU_W, MCP_SPR_BUTTON_H);
+            vx_draw_mc_centered(&g_fb, mlabel, bx0, by0 + 2, VX_MENU_W,
+                                hov ? 0xFFFFFFA0u : 0xFFE0E0E0u);
         }
     }
 
-    /* FREE 态：光标 + 手持应用 + 悬停墙角开关提示（沉浸，无顶部调试条/白弹窗） */
-    if (g_voxel3d_captured == VX_PTR_FREE) {
-        /* 手持应用画在光标右下方 */
-        if (g_held_app >= 0 && g_held_app < g_app_count) {
-            vx_blit_icon(&g_fb, g_held_app, vx_mouse_x + 10, vx_mouse_y + 10, 40);
-        }
-        vx_draw_cursor(vx_mouse_x, vx_mouse_y);
-
-        /* 光标射线命中墙角开关 → 显示"点击返回 2D"提示 */
-        if (g_target_switch) {
-            vx_draw_rect(&g_fb, vx_mouse_x + 12, vx_mouse_y - 22, 120, 22, 0xD0181C24u);
-            zh_draw_string(&g_fb, "点击返回 2D 桌面", vx_mouse_x + 18, vx_mouse_y - 19, 0xFFFFFFFFu, 0);
-        }
-    }
+    if (g_voxel3d_captured == VX_PTR_FREE) vx_draw_cursor(vx_mouse_x, vx_mouse_y);
 }
 
 /* 更新光标悬停的墙角开关状态（FREE 态用光标位置投射） */
 static void vx_update_hover(void) {
-    g_target_switch = 0;
     if (g_voxel3d_captured != VX_PTR_FREE) return;
+    g_target_switch = 0;
     int fw = (int)g_fb_w, fh = (int)g_fb_h;
-    int scaleX = fw / VX_RW, scaleY = fh / VX_RH;
-    int ox = (fw - scaleX * VX_RW) / 2;
-    int oy = (fh - scaleY * VX_RH) / 2;
-    int sx = (vx_mouse_x - ox) / scaleX;
-    int sy = (vx_mouse_y - oy) / scaleY;
+    int sx = (vx_mouse_x * VX_RW) / fw;
+    int sy = (vx_mouse_y * VX_RH) / fh;
     if (sx < 0 || sx >= VX_RW || sy < 0 || sy >= VX_RH) return;
     vx_hit h = vx_cast(sx, sy, 0);
     if (h.hit && vx_block(h.bx, h.by, h.bz) == VX_SWITCH) g_target_switch = 1;
@@ -719,7 +770,9 @@ void voxel3d_render(void) {
     vx_hit ch = vx_cast(VX_RW / 2, VX_RH / 2, 1);
     g_target_frame = -1;
     g_target_app = -1;
+    g_target_switch = 0;
     if (ch.hit) {
+        if (vx_block(ch.bx, ch.by, ch.bz) == VX_SWITCH) g_target_switch = 1;
         int fi = vx_frame_at(ch.bx, ch.by, ch.bz, ch.face);
         if (fi >= 0 && g_frames[fi].app_id >= 0 && g_frames[fi].app_id < g_app_count) {
             g_target_frame = fi;
@@ -732,113 +785,209 @@ void voxel3d_render(void) {
 }
 
 /* ============================================================
- *  交互：启动应用、切换桌面、手势
+ *  交互：启动应用、切换桌面、右键菜单与手势（跨帧状态保留）
  * ============================================================ */
+static void vx_close_overlays(void) {
+    g_menu_open = 0;
+    g_menu_slot = -1;
+    g_menu_hover = -1;
+    g_rename_active = 0;
+    g_rename_slot = -1;
+    g_rename_len = 0;
+    g_rename_buf[0] = 0;
+    g_press_active = 0;
+    g_press_slot = -1;
+    g_prev_lbtn = 0;
+    g_prev_rbtn = 0;
+}
+
 static void vx_launch(int app) {
     if (app < 0 || app >= g_app_count) return;
     slog("[voxel3d] launch app=");
     slog_num("[voxel3d] app id=", app);
-    g_voxel3d_captured = VX_PTR_FREE;   /* 打开应用后自动释放鼠标 */
+    slog("[voxel3d] app name=");
+    slog(vx_app_name(app));
+    g_voxel3d_captured = VX_PTR_FREE;
     g_move_keys = 0;
-    g_voxel3d_mode = 0;                 /* 复用已验证的 2D 窗口系统展示应用 */
+    vx_close_overlays();
+    g_voxel3d_mode = 0;                 /* 回 2D 窗口系统展示应用 */
     g_page = 3;
-    launch_app(app);
+    launch_app(app);                    /* 主循环检测到 3D→2D 边沿后全屏重绘 */
 }
 
 static void vx_switch_2d(void) {
     g_voxel3d_captured = VX_PTR_FREE;
     g_move_keys = 0;
+    vx_close_overlays();
     g_voxel3d_mode = 0;
     g_page = 3;
-    slog("[voxel3d] switch to 2D via corner button");
+    slog("[voxel3d] switch to 2D (F3 / exit)");
 }
 
-/* 长按固定应用到合并底栏常驻区 */
-static void vx_pin_app(int app) {
-    if (app < 0 || app >= g_app_count) return;
-    for (int i = 0; i < VX_MAX_PINNED; i++) if (g_pinned[i] == app) return;
-    for (int i = 0; i < VX_MAX_PINNED; i++) {
-        if (g_pinned[i] < 0) { g_pinned[i] = app; vx_save_bar(); return; }
+static int vx_menu_hit(int mx, int my) {
+    if (!g_menu_open) return -1;
+    if (mx < g_menu_x || mx >= g_menu_x + VX_MENU_W) return -1;
+    for (int i = 0; i < VX_MENU_COUNT; i++) {
+        int y0 = g_menu_y + i * VX_MENU_BTN_PITCH;
+        if (my >= y0 && my < y0 + MCP_SPR_BUTTON_H) return i;
     }
-    /* 常驻区满：替换最后一个 */
-    g_pinned[VX_MAX_PINNED - 1] = app;
-    vx_save_bar();
+    return -1;
 }
 
-/* 左键按下：记录手势起点 */
+static void vx_menu_open_for(int slot, int mx, int my) {
+    if (slot < 0 || slot >= VX_MAX_HOTBAR || g_hotbar[slot] < 0) return;
+    g_menu_open = 1;
+    g_menu_slot = slot;
+    g_hotbar_sel = slot;
+    g_held_app = g_hotbar[slot];
+    g_menu_hover = -1;
+    int x = mx - VX_MENU_W / 2;
+    int y = my - VX_MENU_H - 10;
+    if (x < 8) x = 8;
+    if (x + VX_MENU_W > (int)g_fb_w - 8) x = (int)g_fb_w - VX_MENU_W - 8;
+    if (y > vx_bar_y() - VX_MENU_H - 8) y = vx_bar_y() - VX_MENU_H - 8;
+    if (y < 34) y = 34;
+    g_menu_x = x;
+    g_menu_y = y;
+    slog("[voxel3d] context menu open slot=");
+    slog_num("", (u64)slot);
+    slog_num("[voxel3d] menu app=", (u64)g_hotbar[slot]);
+}
+
+static void vx_start_rename(int slot) {
+    if (slot < 0 || slot >= VX_MAX_HOTBAR || g_hotbar[slot] < 0) return;
+    const char *nm = vx_app_name(g_hotbar[slot]);
+    int ascii_only = 1, n = 0;
+    for (int i = 0; nm[i]; i++) {
+        unsigned char c = (unsigned char)nm[i];
+        if (c < 0x20 || c >= 0x7F) ascii_only = 0;
+        n++;
+    }
+    g_menu_open = 0;
+    g_rename_active = 1;
+    g_rename_slot = slot;
+    g_rename_len = 0;
+    g_rename_buf[0] = 0;
+    if (ascii_only && n <= 40) vx_str_copy(g_rename_buf, nm, (int)sizeof(g_rename_buf));
+    g_rename_len = vx_str_len(g_rename_buf);
+    slog_num("[voxel3d] rename begin app=", (u64)g_hotbar[slot]);
+}
+
+static void vx_do_rename_commit(void) {
+    int slot = g_rename_slot;
+    int app = (slot >= 0 && slot < VX_MAX_HOTBAR) ? g_hotbar[slot] : -1;
+    if (app >= 0 && app < g_app_count && app < MAX_APPS && g_rename_len > 0) {
+        vx_str_copy(g_app_alias[app], g_rename_buf, (int)sizeof(g_app_alias[app]));
+        g_apps[app].display_name = g_app_alias[app];
+        char file[2048];
+        int fp = 0;
+        for (int a = 0; a < MAX_APPS && a < g_app_count; a++) {
+            if (!g_app_alias[a][0]) continue;
+            fp += u32dec((u32)a, file + fp);
+            file[fp++] = ' ';
+            for (int i = 0; g_app_alias[a][i] && fp < (int)sizeof(file) - 2; i++)
+                file[fp++] = g_app_alias[a][i];
+            file[fp++] = '\n';
+        }
+        if (fp > 0) {
+            char n11[11];
+            if (f32_name_to_83_w("VXALIAS.CNF", n11) == 0) {
+                int rc = f32_write_root_file_w(n11, (const u8 *)file, (u32)fp);
+                if (rc != 0) slog_num("[voxel3d] save alias failed rc=", (u64)(u32)rc);
+            }
+        }
+        slog("[voxel3d] rename ok: ");
+        slog(g_rename_buf);
+    }
+    g_rename_active = 0;
+    g_rename_slot = -1;
+}
+
+static void vx_menu_action(int idx) {
+    int slot = g_menu_slot;
+    if (idx == 0) { vx_start_rename(slot); return; }
+    if (idx == 1) {
+        if (slot >= 0 && slot < VX_MAX_HOTBAR) {
+            int next = vx_next_bind_app(g_hotbar[slot]);
+            g_hotbar[slot] = next;
+            g_held_app = next;
+            vx_save_bar();
+            slog_num("[voxel3d] rebind slot=", (u64)slot);
+            slog_num("[voxel3d] rebind app=", (u64)next);
+            slog("[voxel3d] rebind name=");
+            slog(vx_app_name(next));
+        }
+        g_menu_open = 0;
+        return;
+    }
+    g_menu_open = 0;
+}
+
+static void vx_on_right(int mx, int my) {
+    if (g_rename_active) { g_rename_active = 0; return; }
+    if (g_voxel3d_captured == VX_PTR_CAPTURED) {
+        g_voxel3d_captured = VX_PTR_FREE;
+        g_turn_acc = 0;
+        slog("[voxel3d] mouse released (right click)");
+        return;
+    }
+    int slot = vx_slot_hit(mx, my);
+    if (slot >= 0 && g_hotbar[slot] >= 0) vx_menu_open_for(slot, mx, my);
+    else if (g_menu_open) g_menu_open = 0;
+}
+
 static void vx_on_press(int mx, int my) {
-    u64 now = rdtsc();
+    if (g_menu_open) {
+        int mi = vx_menu_hit(mx, my);
+        if (mi >= 0) vx_menu_action(mi);
+        else g_menu_open = 0;
+        g_press_active = 0;
+        return;
+    }
     g_press_active = 1;
-    g_press_mx = mx; g_press_my = my;
-    g_press_tsc = now;
+    g_press_mx = mx;
+    g_press_my = my;
+    g_press_tsc = rdtsc();
     g_press_slot = vx_slot_hit(mx, my);
-    g_press_pin = vx_pin_hit(mx, my);
 }
 
-/* 左键释放：判定长按 / 双击 / 单击（拾取-放置） */
 static void vx_on_release(int mx, int my) {
+    if (!g_press_active) return;
     u64 now = rdtsc();
     u64 dt_ms = (g_tsc_per_sec && g_press_tsc)
                 ? (now - g_press_tsc) * 1000u / g_tsc_per_sec : 0;
-    int moved = (mx - g_press_mx) * (mx - g_press_mx) +
-                (my - g_press_my) * (my - g_press_my);
-    int slot = vx_slot_hit(mx, my);
-    int pin = vx_pin_hit(mx, my);
-
+    int pressed_slot = g_press_slot;
     g_press_active = 0;
     g_press_slot = -1;
-    g_press_pin = -1;
+    int slot = vx_slot_hit(mx, my);
 
-    /* 常驻区：单击直接启动 */
-    if (g_press_pin >= 0 && pin == g_press_pin && dt_ms < VX_GEST_LONG_MS) {
-        if (g_pinned[pin] >= 0) vx_launch(g_pinned[pin]);
-        return;
-    }
-
-    /* 物品栏槽手势 */
-    if (g_press_slot >= 0 && slot == g_press_slot) {
-        /* 长按 → 固定到常驻区 */
-        if (dt_ms >= VX_GEST_LONG_MS && moved <= VX_GEST_MOVE_PX * VX_GEST_MOVE_PX) {
-            if (g_hotbar[slot] >= 0) vx_pin_app(g_hotbar[slot]);
+    /* 核心顺序修复：占用槽先判双击打开，再执行单击选中。不再单击即把物品从槽内拿走。 */
+    if (pressed_slot >= 0 && slot == pressed_slot) {
+        int dbl = (g_last_slot == slot && g_last_slot_tsc != 0 && g_tsc_per_sec &&
+                   (now - g_last_slot_tsc) * 1000u / g_tsc_per_sec < VX_GEST_DBL_MS);
+        g_hotbar_sel = slot;
+        g_held_app = g_hotbar[slot];
+        if (dbl && g_hotbar[slot] >= 0) {
+            g_last_slot = -1;
+            g_last_slot_tsc = 0;
+            slog_num("[voxel3d] hotbar dblclick slot=", (u64)slot);
+            vx_launch(g_hotbar[slot]);
             return;
         }
-        /* 手持应用 + 目标空槽 → 放置到物品栏 */
-        if (g_held_app >= 0 && g_hotbar[slot] < 0) {
-            g_hotbar[slot] = g_held_app;
-            g_held_app = -1;
-            vx_save_bar();
-            return;
-        }
-        /* 双击同槽 → 打开应用 */
-        int dbl = (g_last_slot == slot && g_last_slot_tsc &&
-                   g_tsc_per_sec && (now - g_last_slot_tsc) * 1000u / g_tsc_per_sec < VX_GEST_DBL_MS);
         g_last_slot = slot;
         g_last_slot_tsc = now;
-        if (dbl) {
-            if (g_hotbar[slot] >= 0) vx_launch(g_hotbar[slot]);
-            return;
-        }
-        /* 单击 → 拾起（MC 拾取/放置） */
-        if (g_hotbar[slot] >= 0) {
-            g_held_app = g_hotbar[slot];
-            g_hotbar[slot] = -1;
-            vx_save_bar();
-        }
         return;
     }
 
-    /* 点击 3D 场景空白 → 吸附鼠标转视角（#13） */
-    {
+    /* 点击 3D 场景空白（非顶栏、非底栏）→ 吸附鼠标进入 CAPTURED */
+    if (pressed_slot < 0 && slot < 0 && dt_ms < 600 && my >= 34 && my < vx_bar_y()) {
         int fw = (int)g_fb_w, fh = (int)g_fb_h;
-        int scaleX = fw / VX_RW, scaleY = fh / VX_RH;
-        int ox = (fw - scaleX * VX_RW) / 2;
-        int oy = (fh - scaleY * VX_RH) / 2;
-        int sx = (mx - ox) / scaleX, sy = (my - oy) / scaleY;
+        int sx = (mx * VX_RW) / fw, sy = (my * VX_RH) / fh;
         vx_hit h = (sx >= 0 && sx < VX_RW && sy >= 0 && sy < VX_RH)
                    ? vx_cast(sx, sy, 0) : vx_cast(VX_RW / 2, VX_RH / 2, 1);
         if (h.hit && vx_block(h.bx, h.by, h.bz) == VX_SWITCH) {
             vx_switch_2d();
-        } else if (my < vx_bar_y()) {
+        } else {
             g_voxel3d_captured = VX_PTR_CAPTURED;
             g_turn_acc = 0;
             slog("[voxel3d] mouse captured (click desktop)");
@@ -942,6 +1091,45 @@ static void vx_remove_frame(void) {
     vx_save_frames();
 }
 
+/* Set-1 字母/数字扫描码 → ASCII（重命名输入用） */
+static char vx_sc_to_ascii(u8 sc, int shift) {
+    static const char r1[] = "qwertyuiop";
+    static const char r2[] = "asdfghjkl";
+    static const char r3[] = "zxcvbnm";
+    char c = 0;
+    if (sc >= 0x10 && sc <= 0x19) c = r1[sc - 0x10];
+    else if (sc >= 0x1E && sc <= 0x26) c = r2[sc - 0x1E];
+    else if (sc >= 0x2C && sc <= 0x32) c = r3[sc - 0x2C];
+    else if (sc >= 0x02 && sc <= 0x0A) return (char)('1' + (sc - 0x02));
+    else if (sc == 0x0B) return '0';
+    else if (sc == 0x39) return ' ';
+    else if (sc == 0x0C) return shift ? '_' : '-';
+    else if (sc == 0x0D) return shift ? '+' : '=';
+    if (!c) return 0;
+    return shift ? (char)(c - 32) : c;
+}
+
+static void vx_rename_key(u8 b) {
+    if (b == 0x01) {            /* Esc 取消 */
+        slog("[voxel3d] rename cancel");
+        g_rename_active = 0;
+        return;
+    }
+    if (b == 0x1C) {            /* Enter 提交 */
+        vx_do_rename_commit();
+        return;
+    }
+    if (b == 0x0E) {            /* Backspace */
+        if (g_rename_len > 0) g_rename_buf[--g_rename_len] = 0;
+        return;
+    }
+    char c = vx_sc_to_ascii(b, g_shift_down);
+    if (c && g_rename_len < (int)sizeof(g_rename_buf) - 1) {
+        g_rename_buf[g_rename_len++] = c;
+        g_rename_buf[g_rename_len] = 0;
+    }
+}
+
 static void vx_key(u8 sc) {
     if (sc == 0xE0) { g_key_e0 = 1; return; }
     int rel = (sc & 0x80) != 0;
@@ -949,6 +1137,12 @@ static void vx_key(u8 sc) {
 
     if (b == 0x1D) { g_ctrl_down = !rel; g_key_e0 = 0; return; }
     if (b == 0x38) { g_alt_down = !rel; g_key_e0 = 0; return; }
+    if (b == 0x2A || b == 0x36) { g_shift_down = rel ? 0 : 1; return; }
+
+    if (g_rename_active) {
+        if (!rel) vx_rename_key(b);
+        return;
+    }
     if (rel) {
         int e0 = g_key_e0; g_key_e0 = 0;
         int bit = 0;
@@ -969,21 +1163,29 @@ static void vx_key(u8 sc) {
         return;
     }
 
-    /* Esc / Ctrl+Alt+F1：CAPTURED → FREE（释放鼠标） */
+    /* Esc / Ctrl+Alt+F1 */
     if (b == 0x01 || (g_ctrl_down && g_alt_down && b == 0x3B)) {
-        if (g_voxel3d_captured == VX_PTR_CAPTURED)
-            slog("[voxel3d] mouse released");
+        if (g_menu_open) { g_menu_open = 0; return; }
+        if (g_voxel3d_captured == VX_PTR_CAPTURED) slog("[voxel3d] mouse released");
         g_voxel3d_captured = VX_PTR_FREE;
         g_key_e0 = 0;
         return;
     }
-    /* F3：切回 2D（2D 侧 F3 回 3D，双向入口） */
+    /* F3：切回 2D */
     if (b == 0x3D) {
         vx_switch_2d();
         g_key_e0 = 0;
         return;
     }
-    /* 数字键 1-9：切换手上的应用（g_held_app = 该槽应用） */
+    /* ` 键：切换自由光标 / 捕获视角 */
+    if (!g_key_e0 && b == 0x29) {
+        if (g_menu_open) g_menu_open = 0;
+        g_voxel3d_captured = (g_voxel3d_captured == VX_PTR_FREE) ? VX_PTR_CAPTURED : VX_PTR_FREE;
+        g_turn_acc = 0;
+        return;
+    }
+    if (g_menu_open) return; /* 菜单打开时屏蔽移动/放置快捷键 */
+    /* 数字键 1-9：选择槽位（不拿起、不清空槽） */
     if (!g_key_e0 && b >= 0x02 && b <= 0x0A) {
         g_hotbar_sel = b - 0x02;
         g_held_app = g_hotbar[g_hotbar_sel];
@@ -1004,14 +1206,47 @@ static void vx_key(u8 sc) {
     else if (b == 0x20) g_move_keys |= MK_RIGHT;
     else if (b == 0x10) g_move_keys |= MK_TL;
     else if (b == 0x13) g_move_keys |= MK_TR;
-    else if (b == 0x12) vx_place_frame();   /* E 放置展示框 */
-    else if (b == 0x2D) vx_remove_frame();  /* X 移除展示框 */
+    else if (b == 0x12 && g_voxel3d_captured == VX_PTR_CAPTURED) vx_place_frame();
+    else if (b == 0x2D && g_voxel3d_captured == VX_PTR_CAPTURED) vx_remove_frame();
     else if (b == 0x1C && g_voxel3d_captured == VX_PTR_CAPTURED) vx_click_crosshair();
 }
 
-/* ============================================================
- *  初始化与每帧驱动
- * ============================================================ */
+/* 读取 VXALIAS.CNF 应用自定义名称 */
+static void vx_load_aliases(void) {
+    u8 *data = 0;
+    u32 size = 0;
+    if (f32_read_path_lfn_w("VXALIAS.CNF", &data, &size) != 0 || !data || !size) return;
+    u32 pos = 0;
+    while (pos < size) {
+        int id = 0, has = 0;
+        while (pos < size && data[pos] == ' ') pos++;
+        while (pos < size && data[pos] >= '0' && data[pos] <= '9') {
+            id = id * 10 + (data[pos] - '0'); pos++; has = 1;
+        }
+        while (pos < size && data[pos] == ' ') pos++;
+        u32 st = pos;
+        while (pos < size && data[pos] != '\n' && data[pos] != '\r') pos++;
+        u32 end = pos;
+        while (pos < size && (data[pos] == '\n' || data[pos] == '\r')) pos++;
+        if (!has || id < 0 || id >= g_app_count || id >= MAX_APPS || end <= st) continue;
+        int n = (int)(end - st);
+        if (n >= (int)sizeof(g_app_alias[id])) n = (int)sizeof(g_app_alias[id]) - 1;
+        for (int i = 0; i < n; i++) g_app_alias[id][i] = (char)data[st + i];
+        g_app_alias[id][n] = 0;
+        g_apps[id].display_name = g_app_alias[id];
+    }
+}
+
+void voxel3d_set_cursor(int x, int y) {
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (g_fb_w && x >= (int)g_fb_w) x = (int)g_fb_w - 1;
+    if (g_fb_h && y >= (int)g_fb_h) y = (int)g_fb_h - 1;
+    vx_mouse_x = x;
+    vx_mouse_y = y;
+    vx_cursor_init = 1;
+}
+
 void voxel3d_init(void) {
     if (VX_GX > 32 || VX_GY > 16 || VX_GZ > 32 ||
         VX_TEX_SIZE != 16 || VX_RW > 512 || VX_RH > 512 ||
@@ -1026,34 +1261,55 @@ void voxel3d_init(void) {
         for (int i = 0; i < VX_MAX_HOTBAR && i < g_app_count; i++) g_hotbar[i] = i;
     }
     vx_load_bar();
+    vx_load_aliases();
     vx_load_frames();
     vx_build_textures();
     g_mcp_ok = (mcpack_load() == 0);
+    if (!g_mcp_ok) desktop_fatal("V3D-E04 VANILLA MCPACK MISSING OR SIZE MISMATCH");
     vx_build_house();
     vx_seed_default_frames();
 
-    /* 出生点：房间中央偏南，面向 z=0 展示框墙（yaw=768 → sin=-1，朝 -Z） */
+    /* 出生点：房间中央偏南，面向 z=0 展示框墙 */
     cam_x = 8 * VX_FP + VX_FP / 2;
     cam_y = VX_EYE_Y;
     cam_z = 7 * VX_FP + VX_FP / 2;
     cam_yaw = 768;
     cam_pitch = 0;
-    g_voxel3d_captured = VX_PTR_FREE;   /* 默认自由光标，移动不转视角 */
-    g_voxel3d_popup = 0;                /* 沉浸模式无开机弹窗 */
-    g_held_app = -1;
+    g_voxel3d_captured = VX_PTR_FREE;
+    g_voxel3d_popup = 0;
+    g_held_app = g_hotbar[0];
     g_hotbar_sel = 0;
     g_move_keys = 0;
     g_last_move_tsc = 0;
     vx_cursor_init = 0;
-    slog("[voxel3d] 3D room desktop ready");
+    vx_close_overlays();
+    slog("[voxel3d] 3D room desktop ready (vanilla MC HUD, hotbar apps):");
+    for (int i = 0; i < VX_MAX_HOTBAR; i++) {
+        slog_num("  slot=", (u64)i);
+        slog_num("  app=", (u64)(g_hotbar[i] < 0 ? 255 : g_hotbar[i]));
+        slog("  name=");
+        slog(vx_app_name(g_hotbar[i]));
+    }
 }
 
 void voxel3d_enter(void) {
     g_voxel3d_mode = 1;
-    g_voxel3d_captured = VX_PTR_FREE;   /* 回到 3D 默认 FREE，点击桌面才吸附 */
+    g_voxel3d_captured = VX_PTR_FREE;
     g_move_keys = 0;
     vx_cursor_init = 0;
+    g_prev_lbtn = g_prev_rbtn = 0;
+    vx_close_overlays();
     slog("[voxel3d] enter 3D room desktop");
+}
+
+static void vx_serial_left_click(void) {
+    if (g_voxel3d_captured == VX_PTR_CAPTURED) {
+        vx_click_crosshair();
+        return;
+    }
+    vx_on_press(vx_mouse_x, vx_mouse_y);
+    if (g_voxel3d_mode != 1) return;
+    vx_on_release(vx_mouse_x, vx_mouse_y);
 }
 
 void voxel3d_frame(void) {
@@ -1068,40 +1324,69 @@ void voxel3d_frame(void) {
     /* 键盘：排空 srv.input.kbd.poll */
     {
         u8 sc;
-        while (dt_kbd_poll(&sc)) vx_key(sc);
+        while (dt_kbd_poll(&sc)) {
+            vx_key(sc);
+            if (g_voxel3d_mode != 1) return; /* F3/菜单切出 3D：不再渲染 3D 帧覆盖 2D */
+        }
     }
-    /* 鼠标：驱动绝对坐标增量 → 自维护光标并 clamp 在 3D 画面内（不溢出） */
+
+    /* 串口 !C / !R 测试点击（计数器保留同帧多次点击） */
+    {
+        int lc = g_serial_left_clicks; g_serial_left_clicks = 0;
+        int rc = g_serial_right_clicks; g_serial_right_clicks = 0;
+        if (lc > 8) lc = 8;
+        if (rc > 8) rc = 8;
+        for (int i = 0; i < rc; i++) vx_on_right(vx_mouse_x, vx_mouse_y);
+        for (int i = 0; i < lc && g_voxel3d_mode == 1; i++) vx_serial_left_click();
+        if (g_voxel3d_mode != 1) return;
+    }
+
+    /* 真实鼠标：g_prev_lbtn/g_prev_rbtn 跨帧保存，按下/释放沿均不丢 */
     {
         int dx = 0, dy = 0;
         u32 btns = 0;
-        int old_btn = 0;
         while (dt_mouse_delta(&dx, &dy, &btns)) {
-            int new_btn = (int)(btns & 1u);
+            int new_l = (int)(btns & 1u);
+            int new_r = (int)((btns >> 1) & 1u);
             if (g_voxel3d_captured == VX_PTR_CAPTURED) {
-                /* 吸附态：转视角（亚像素累加消除整数截断），光标锁中心 */
                 g_turn_acc += dx * 16;
                 cam_yaw = (cam_yaw + (g_turn_acc >> 5)) & 1023;
                 g_turn_acc &= 31;
                 cam_pitch -= dy / 3;
                 if (cam_pitch < -64) cam_pitch = -64;
                 if (cam_pitch > 64) cam_pitch = 64;
-                if (new_btn && !old_btn) vx_click_crosshair();
+                if (new_l && !g_prev_lbtn) vx_click_crosshair();
+                /* 右键释放鼠标回 FREE */
+                if (new_r && !g_prev_rbtn) {
+                    g_voxel3d_captured = VX_PTR_FREE;
+                    g_turn_acc = 0;
+                    slog("[voxel3d] mouse released (right click)");
+                }
             } else {
-                /* FREE 态：移动光标不转视角，clamp 在 [0,fw)×[0,fh) */
-                vx_mouse_x += dx;
-                vx_mouse_y += dy;
+                (void)dx; (void)dy;
+                int mx = vx_mouse_x, my = vx_mouse_y;
+                dt_mouse_pos(&mx, &my);
+                vx_mouse_x = mx;
+                vx_mouse_y = my;
                 if (vx_mouse_x < 0) vx_mouse_x = 0;
                 if (vx_mouse_y < 0) vx_mouse_y = 0;
                 if (vx_mouse_x >= fw) vx_mouse_x = fw - 1;
                 if (vx_mouse_y >= fh) vx_mouse_y = fh - 1;
-                if (new_btn && !old_btn) vx_on_press(vx_mouse_x, vx_mouse_y);
-                if (!new_btn && old_btn) vx_on_release(vx_mouse_x, vx_mouse_y);
+                if (new_l && !g_prev_lbtn) vx_on_press(vx_mouse_x, vx_mouse_y);
+                if (!new_l && g_prev_lbtn) vx_on_release(vx_mouse_x, vx_mouse_y);
+                if (new_r && !g_prev_rbtn) vx_on_right(vx_mouse_x, vx_mouse_y);
             }
-            old_btn = new_btn;
+            g_prev_lbtn = new_l;
+            g_prev_rbtn = new_r;
+            g_mouse_x = vx_mouse_x;
+            g_mouse_y = vx_mouse_y;
+            if (g_voxel3d_mode != 1) return;
         }
     }
 
+    if (g_menu_open) g_menu_hover = vx_menu_hit(vx_mouse_x, vx_mouse_y);
     vx_apply_movement();
+    if (g_voxel3d_mode != 1) return;
     voxel3d_render();
     flip_buffer();
 

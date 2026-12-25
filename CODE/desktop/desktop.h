@@ -225,7 +225,7 @@ typedef struct {
      * pe_file 非 0 时 launch_app 走 launch_pe_app → run_windowed 桌面嵌入。 */
     const char *pe_file;
     const char *pe_args;
-    /* M2: 1 = 来自 user/desktop/*.lnk 的用户快捷方式（桌面只显示这些） */
+    /* M2: 1 = 来自 user/desktop 目录下 lnk 文件的用户快捷方式（桌面只显示这些） */
     int user_desktop;
     /* M3: 按路径启动的外部 ELF（STARTMENU.CNF 的 bin/xxx.elf 条目）。
      * 与 elf_name（FAT32 根 8.3 名）互斥，launch_app 优先走 elf_path。 */
@@ -337,6 +337,7 @@ extern const pe_service *g_pe_svc;
 extern int g_mouse_x, g_mouse_y;
 extern int g_mouse_btn;      /* bit0=左 bit1=右 */
 extern int g_left_pressed, g_left_released, g_right_pressed;
+extern int g_serial_left_clicks, g_serial_right_clicks;
 extern int g_cursor_saved;
 extern int g_cursor_old_x, g_cursor_old_y;
 extern int g_shift, g_ctrl, g_alt, g_e0;
@@ -482,7 +483,8 @@ int  dt_kbd_poll(u8 *sc);          /* 1 = 取到一个扫描码 */
 void dt_kbd_inject(u8 sc);         /* dev 串口测试：插入一个 Set-1 扫描码 */
 void ps2_mouse_init(void);         /* 兼容名：仅做输入总线就绪检查 */
 int  ps2_mouse_poll(void);
-int  dt_mouse_delta(int *dx, int *dy, u32 *btns); /* 3D 转视角：原始相对位移 */
+int  dt_mouse_delta(int *dx, int *dy, u32 *btns);
+void dt_mouse_pos(int *x, int *y); /* 读取鼠标绝对坐标（避免 += 位移漂移） */
 char scan_to_ascii(u8 sc, int shift);
 u16  scancode_to_linux_keycode(u8 base, int e0);
 void cursor_save_bg(int mx, int my);
