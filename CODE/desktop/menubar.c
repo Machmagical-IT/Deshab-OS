@@ -32,6 +32,7 @@ static const mb_item k_window[] = {
 
 static int g_mb_menu = MB_NONE;
 static int g_title_rect[MB_COUNT][4];
+static int g_3d_rect[4];
 static int g_wifi_rect[4], g_cc_rect[4];
 static int g_menu_rect[4];
 static int g_item_rect[MB_MAX_ITEMS][4];
@@ -183,6 +184,11 @@ void menubar_draw(void) {
     text(name, g_title_rect[MB_APP][0] + 10, ty, t->text_primary);
     text("窗口", g_title_rect[MB_WINDOW][0] + 9, ty, t->text_primary);
 
+    /* 3D 桌面入口：点击直接切到 3D（与 F3 同一 voxel3d_enter 路径） */
+    set_rect(g_3d_rect, g_title_rect[MB_WINDOW][0] + g_title_rect[MB_WINDOW][2] + 2,
+             0, zh_string_width("3D 桌面", 0) + 18, MB_H);
+    text("3D 桌面", g_3d_rect[0] + 9, ty, t->text_primary);
+
     /* 右侧：时钟 ← 控制中心 ← Wi-Fi */
     clock_text(clk);
     tw = zh_string_width(clk, 0);
@@ -253,6 +259,7 @@ void menubar_draw_menus(void) {
 void menubar_pointer(int mx, int my) {
     int m;
     if (g_mb_menu == MB_NONE || my >= MB_H) return;
+    if (rect_hit(g_3d_rect, mx, my)) { g_mb_menu = MB_NONE; return; }
     for (m = MB_APPLE; m < MB_COUNT; m++)
         if (rect_hit(g_title_rect[m], mx, my)) g_mb_menu = m;
 }
@@ -292,6 +299,12 @@ static void do_action(int action) {
 
 int menubar_click(int mx, int my) {
     int m, i;
+    if (my >= 0 && my < MB_H && rect_hit(g_3d_rect, mx, my)) {
+        taskbar_cards_close();
+        g_mb_menu = MB_NONE;
+        voxel3d_enter();
+        return 1;
+    }
     if (g_mb_menu != MB_NONE) {
         if (rect_hit(g_menu_rect, mx, my)) {
             const mb_item *items;
